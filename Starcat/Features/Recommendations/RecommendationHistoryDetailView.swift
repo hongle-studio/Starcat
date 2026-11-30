@@ -152,16 +152,28 @@ private struct RecommendationEvidenceHeader: View {
         }
     }
 
+    /// 固定图标宽度，切换反馈时不会挤动展开箭头。
     @ViewBuilder
     private var feedbackButton: some View {
-        if entry.feedback(starredIDs: dependencies.starredRegistry.ids) == .dismissed {
-            Button("recommendations.history.restore") {
-                Task { await dependencies.dailyRecommendationStore.restoreInterest(entry.id) }
+        let isDismissed = entry.feedback(starredIDs: dependencies.starredRegistry.ids) == .dismissed
+        if isDismissed || !dependencies.starredRegistry.contains(ghRepoId: entry.id) {
+            let title = isDismissed
+                ? Text("recommendations.history.restore")
+                : Text("recommendations.history.dismissed")
+            Button {
+                Task {
+                    if isDismissed {
+                        await dependencies.dailyRecommendationStore.restoreInterest(entry.id)
+                    } else {
+                        await dependencies.dailyRecommendationStore.dismiss(entry.id)
+                    }
+                }
+            } label: {
+                Image(systemName: isDismissed ? "heart.fill" : "heart.slash")
+                    .frame(width: 20)
             }
-        } else if !dependencies.starredRegistry.contains(ghRepoId: entry.id) {
-            Button("recommendations.history.dismissed") {
-                Task { await dependencies.dailyRecommendationStore.dismiss(entry.id) }
-            }
+            .help(title)
+            .accessibilityLabel(title)
         }
     }
 }
@@ -169,6 +181,7 @@ private struct RecommendationEvidenceHeader: View {
 /// 推荐理由是纯正文加受控项目链接；原生附件让头像和链接共用文字排版、换行及链接光标。
 /// MarkdownUI 会把链接内的图片走 AttributedString 路径丢弃，不能仅靠补 Markdown 图片修复。
 struct RecommendationEvidenceText: View {
+    @Environment(AppSettings.self) private var markdownSettings: AppSettings?
     let markdown: String
     let sources: [RecommendationSeed]
     @Environment(\.openURL) private var openURL
@@ -180,7 +193,11 @@ struct RecommendationEvidenceText: View {
             content: Self.attributedContent(
                 markdown: markdown,
                 avatars: avatars,
-                fontSize: interfaceScale.scaled(RAGConversationTypography.answerText.pointSize)
+                fontSize: MarkdownTypography.bodyFontSize(
+                    scale: interfaceScale,
+                    adjustment: markdownSettings?.readmeFontSizeAdjustment ?? 0,
+                    baseline: .compact
+                )
             ),
             onOpen: { openURL($0) }
         )
@@ -212,7 +229,7 @@ struct RecommendationEvidenceText: View {
         let result = NSMutableAttributedString(attributedString: NSAttributedString(parsed))
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = fontSize * 0.22
-        let avatarSize = fontSize * 14 / RAGConversationTypography.answerText.pointSize
+        let avatarSize = fontSize * 14 / MarkdownTypography.bodySize
         result.addAttributes([
             .font: NSFont.systemFont(ofSize: fontSize),
             .foregroundColor: NSColor.labelColor,
@@ -309,7 +326,7 @@ extension RepoRecommendationItem {
             repoID: repoID, fullName: fullName, owner: parts.first ?? "",
             name: parts.count == 2 ? parts[1] : "", description: description,
             homepage: nil, language: language, stars: stars, forks: forks,
-            watchers: 0, subscribers: 0, openIssues: 0, ownerAvatar: nil,
+            watchers: 0, subscribers: nil, openIssues: 0, ownerAvatar: nil,
             defaultBranch: nil, licenseSpdx: nil, topics: [], platforms: [],
             pushedAt: nil, updatedAt: nil, createdAt: nil, isArchived: archived, isFork: false,
             latestReleaseTag: nil, latestReleaseAt: nil, latestReleaseURL: nil,

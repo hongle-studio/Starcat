@@ -14,8 +14,8 @@ import Observation
 @MainActor
 @Observable
 final class AwesomeStore {
-    /// 与主 Repo List 保持一致，首屏只读取 40 条；距离页尾 10 行时预取下一页。
-    static let repositoryPageSize = 40
+    /// 与主 Repo List 共用页大小，默认浏览按页读取 SQLite。
+    static let repositoryPageSize = ListPaginationPolicy.repoCardPageSize
     /// 页面销毁不等于数据失效；派生快照跟随账户会话，重入时按查询身份复用。
     let listModel = AwesomeListModel()
 
@@ -30,6 +30,7 @@ final class AwesomeStore {
     private(set) var repositoryTotalCount = 0
     private(set) var hasMoreRepositories = false
     private(set) var isLoadingMoreRepositories = false
+    private(set) var appendFailed = false
     private(set) var hasCompletedSourceSetup = false
     private(set) var isLoading = false
     private(set) var isRefreshing = false
@@ -50,7 +51,7 @@ final class AwesomeStore {
     private let customSourceService: AwesomeCustomSourceService
     private var loadTask: Task<Void, Never>?
     private var cachedLoadTask: Task<Void, Never>?
-    private var hasLoadedCachedState = false
+    private(set) var hasLoadedCachedState = false
     private var accountGeneration: UInt64 = 0
     private var selectionLoadTask: Task<Void, Never>?
     private var completeLoadTask: Task<Void, Never>?
@@ -239,7 +240,7 @@ final class AwesomeStore {
         await loadRepositoryPage(append: true)
     }
 
-    /// 搜索、非原始排序和需要全局事实的筛选必须在完整结果集上执行，不能把当前 40 条
+    /// 搜索、非原始排序和需要全局事实的筛选必须在完整结果集上执行，不能把当前页
     /// 当成全部数据。完整读取只查一次本地库、只发布一次，不逐页重复 COUNT / 解码 / 刷新 UI。
     func loadAllRepositoryPages() async {
         await selectionLoadTask?.value
@@ -456,6 +457,7 @@ final class AwesomeStore {
         let generation = repositoryLoadGeneration
         let requestedSourceID = selectedSourceID
         let offset = append ? repositories.count : 0
+        appendFailed = false
         if append { isLoadingMoreRepositories = true }
         defer {
             if append, repositoryLoadGeneration == generation { isLoadingMoreRepositories = false }
@@ -485,6 +487,10 @@ final class AwesomeStore {
         // GRDB/测试替身不保证响应取消；旧选择即使晚返回，也不能覆盖当前来源。
         guard !Task.isCancelled, repositoryLoadGeneration == generation,
               selectedSourceID == requestedSourceID else { return }
+        if page.readFailed, append {
+            appendFailed = true
+            return
+        }
         if append {
             let existingIDs = Set(repositories.map(\.id))
             repositories.append(contentsOf: page.repositories.filter { !existingIDs.contains($0.id) })

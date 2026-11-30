@@ -14,13 +14,14 @@ import SwiftUI
 struct FollowGraphWindowOverlay<Content: View>: NSViewRepresentable {
     let isPresented: Bool
     let onEscape: () -> Void
+    var onFind: (() -> Void)? = nil
     @ViewBuilder var content: () -> Content
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> Probe {
         let view = Probe()
         view.changed = { [weak coordinator = context.coordinator, weak view] in
-            if let view { coordinator?.attach(view) }
+            if let view { coordinator?.scheduleAttach(view) }
         }
         return view
     }
@@ -28,15 +29,10 @@ struct FollowGraphWindowOverlay<Content: View>: NSViewRepresentable {
     func updateNSView(_ view: Probe, context: Context) {
         let coordinator = context.coordinator
         coordinator.onEscape = onEscape
+        coordinator.onFind = onFind
         guard isPresented else { coordinator.detach(); return }
         let root = AnyView(content().environment(\.self, context.environment).appLocaleEnvironment())
-        if let host = coordinator.host { host.rootView = root }
-        else {
-            coordinator.host = NSHostingView(rootView: root)
-            coordinator.host?.sizingOptions = []
-            coordinator.host?.safeAreaRegions = []
-        }
-        coordinator.attach(view)
+        coordinator.update(root, from: view)
     }
 
     static func dismantleNSView(_ nsView: Probe, coordinator: Coordinator) {
@@ -44,32 +40,79 @@ struct FollowGraphWindowOverlay<Content: View>: NSViewRepresentable {
         coordinator.detach()
     }
 
-    /// Escape monitor 仅消费所属窗口的 Escape，不拦截其他窗口的键盘操作。
+    /// 按键监听跟随覆盖层，只处理所属窗口并将关闭顺序交给内容。
     @MainActor final class Coordinator {
-        var host: NSHostingView<AnyView>?
+        private(set) var host: NSHostingView<AnyView>?
         var onEscape: (() -> Void)?
+        var onFind: (() -> Void)?
+        private var pendingRoot: AnyView?
+        private var attachScheduled = false
         private weak var window: NSWindow?
         private weak var previousResponder: NSResponder?
         private var monitor: Any?
 
-        func attach(_ probe: Probe) {
-            guard let host, let window = probe.window, let container = window.contentView?.superview else { return }
-            if host.superview !== container {
-                self.window = window
-                previousResponder = window.firstResponder
-                container.addSubview(host, positioned: .above, relativeTo: nil)
-                window.makeFirstResponder(host)
-                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                    guard let self, event.window === self.window, event.keyCode == 53 else { return event }
-                    self.onEscape?()
-                    return nil
+        func update(_ root: AnyView, from probe: Probe) {
+            pendingRoot = root
+            scheduleAttach(probe)
+        }
+
+        /// SwiftUI 正在布局导航树时，挂载另一个 hosting tree 和转移焦点可能重入窗口布局。
+        /// 等当前布局结束再应用最新内容。挂载后由 autoresizing 跟随窗口尺寸。
+        func scheduleAttach(_ probe: Probe) {
+            guard !attachScheduled, let container = probe.window?.contentView?.superview,
+                  pendingRoot != nil || (host != nil && host?.superview !== container) else { return }
+            attachScheduled = true
+            DispatchQueue.main.async { [weak self, weak probe] in
+                guard let self else { return }
+                attachScheduled = false
+                if let probe { attach(probe) }
+            }
+        }
+
+        private func attach(_ probe: Probe) {
+            guard let window = probe.window, let container = window.contentView?.superview else { return }
+            if let root = pendingRoot {
+                pendingRoot = nil
+                if let host {
+                    host.rootView = root
+                } else {
+                    let view = NSHostingView(rootView: root)
+                    view.sizingOptions = []
+                    view.safeAreaRegions = []
+                    view.autoresizingMask = [.width, .height]
+                    host = view
                 }
             }
+            guard let host, host.superview !== container else { return }
             host.frame = container.bounds
-            host.autoresizingMask = [.width, .height]
+            if self.window !== window {
+                if let monitor { NSEvent.removeMonitor(monitor) }
+                self.window = window
+                previousResponder = window.firstResponder
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self, event.window === self.window else { return event }
+                    if event.keyCode == 53 {
+                        // 含搜索框时，先让输入法用 Esc 取消未上屏的候选词。
+                        if self.onFind != nil,
+                           (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true { return event }
+                        self.onEscape?()
+                        return nil
+                    }
+                    let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                    if let onFind = self.onFind, modifiers == .command,
+                       event.charactersIgnoringModifiers?.lowercased() == "f" {
+                        if !event.isARepeat { onFind() }
+                        return nil
+                    }
+                    return event
+                }
+            }
+            container.addSubview(host, positioned: .above, relativeTo: nil)
+            window.makeFirstResponder(host)
         }
 
         func detach() {
+            pendingRoot = nil
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
             let wasMounted = host?.superview != nil

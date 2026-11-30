@@ -499,7 +499,7 @@ enum AppEndpoints {
             static func repoReleases(owner: String, repo: String) -> String {
                 "/repos/\(owner)/\(repo)/releases"
             }
-            /// `GET/PUT/DELETE /repos/{owner}/{repo}/subscription` —— release 订阅。
+            /// `GET/PUT/DELETE /repos/{owner}/{repo}/subscription` —— 当前用户的仓库通知设置。
             static func repoSubscription(owner: String, repo: String) -> String {
                 "/repos/\(owner)/\(repo)/subscription"
             }
@@ -616,6 +616,25 @@ enum AppEndpoints {
             static let accessToken = "/login/oauth/access_token"
             /// `https://github.com/login/device` —— 用户在浏览器里输入 user_code 的页面（verification URI）。
             static let deviceVerification = "/login/device"
+        }
+
+        static func url(_ path: String) -> URL {
+            appendPath(path, to: baseURL)
+        }
+    }
+
+    /// X 官方本机授权与读帖使用固定域名，避免将用户令牌发送到自定义服务。
+    enum XAPI {
+        static let baseURL = URL(string: "https://api.x.com")!
+        static let authorizationURL = URL(string: "https://x.com/i/oauth2/authorize")!
+
+        enum Paths {
+            static let token = "/2/oauth2/token"
+            static let revoke = "/2/oauth2/revoke"
+            static let userLookupRoot = "/2/users/by/username/"
+
+            static func userByUsername(_ handle: String) -> String { "\(userLookupRoot)\(handle)" }
+            static func userPosts(_ id: String) -> String { "/2/users/\(id)/tweets" }
         }
 
         static func url(_ path: String) -> URL {

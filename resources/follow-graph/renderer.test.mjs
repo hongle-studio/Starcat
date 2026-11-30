@@ -6,15 +6,526 @@ import vm from 'node:vm';
 import { buildSync } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { ProgressiveReveal } from './progressive-reveal.mjs';
+import { StarHistoryPlayback, starHistoryAspect, starHistoryRootRadius } from './star-history.mjs';
 import * as forces from 'd3-force-3d';
 
-const source = buildSync({
-  entryPoints: [fileURLToPath(new URL('entry.js', import.meta.url))],
+const bundle = entry => buildSync({
+  entryPoints: [fileURLToPath(new URL(entry, import.meta.url))],
   bundle: true, write: false, format: 'cjs', external: ['force-graph', 'd3-force-3d']
 }).outputFiles[0].text;
 
+const source = bundle('entry.js');
+
+const starData = () => ({
+  kind: 'stars', dark: true,
+  nodes: [
+    { id: '1', login: 'octocat', name: 'Octocat',
+      avatar: 'starcat-follow-avatar://cache/image?url=https%3A%2F%2Favatars.githubusercontent.com%2Fu%2F1%3Fs%3D64' },
+    { id: '40', name: 'owner/early', position: 0 },
+    { id: '10', name: 'owner/middle', position: 0.75 },
+    { id: '11', name: 'owner/late', position: 1 }
+  ],
+  links: []
+});
+
+function starDataWithCount(count) {
+  const data = starData();
+  data.nodes = [data.nodes[0], ...Array.from({ length: count }, (_, index) => ({
+    id: String(index + 100), name: `owner/repo-${index}`, position: index / (count - 1)
+  }))];
+  return data;
+}
+
+function paintStarRoot(renderer) {
+  const root = renderer.props.get('graphData').nodes[0];
+  renderer.props.get('nodeCanvasObject')(root, renderer.canvasContext, 1);
+  renderer.props.get('onRenderFramePost')(renderer.canvasContext, 1);
+}
+
+function visibleStarIDs(renderer) {
+  return Array.from(renderer.props.get('graphData').nodes
+    .filter(renderer.props.get('nodeVisibility')), node => node.id);
+}
+
+test('star replay presents the account initial while its avatar is still loading', () => {
+  const replay = renderer({ reduced: false });
+  replay.update(1, starData());
+  assert.equal(replay.images.length, 1);
+  assert.ok(replay.calls.some(([name, text]) => name === 'fillText' && text === 'O'));
+  paintStarRoot(replay);
+  assert.equal(replay.messages.at(-1).type, 'presented');
+  replay.frame();
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40']);
+  replay.images[0].onload();
+  assert.ok(replay.calls.some(([name, image]) => name === 'drawImage' && image === replay.images[0]));
+  assert.equal(replay.messages.filter(message => message.type === 'presented').length, 1);
+  replay.window.followGraph.destroy();
+});
+
+test('the star account avatar follows canvas zoom and keeps its picking circle aligned', () => {
+  const replay = renderer({ reduced: true });
+  replay.update(1, starData());
+  const [account, repo] = replay.props.get('graphData').nodes;
+  const paint = replay.props.get('nodeCanvasObject');
+  const paintHitArea = replay.props.get('nodePointerAreaPaint');
+  const lastRadius = () => replay.calls.findLast(([name]) => name === 'arc')[3];
+
+  for (const scale of [0.05, 1, 4, 8]) {
+    paint(account, replay.canvasContext, scale);
+    const avatarWidth = replay.calls.findLast(([name]) => name === 'drawImage')[4];
+    assert.equal(avatarWidth * scale, 2 * starHistoryRootRadius * scale);
+    assert.equal(lastRadius(), avatarWidth / 2);
+    paintHitArea(account, '#123456', replay.canvasContext, scale);
+    assert.equal(lastRadius(), avatarWidth / 2);
+
+    paint(repo, replay.canvasContext, scale);
+    assert.equal(lastRadius(), repo.radius);
+  }
+  replay.window.followGraph.destroy();
+});
+
+test('star replay starts at the logo, grows avatars with the shared pop and preserves positions on seek', () => {
+  const replay = renderer({ reduced: false });
+  replay.update(1, starData());
+  replay.frame(500);
+  assert.deepEqual(visibleStarIDs(replay), ['1']);
+  paintStarRoot(replay);
+  replay.frame(34);
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40']);
+
+  const first = replay.props.get('graphData').nodes[1];
+  const paintWidth = () => {
+    replay.props.get('nodeCanvasObject')(first, replay.canvasContext, 1);
+    return replay.calls.findLast(([name]) => name === 'drawImage')[4];
+  };
+  replay.frame(220);
+  const overshoot = paintWidth();
+  replay.frame(150);
+  assert.ok(overshoot > paintWidth(), 'avatar settles after the entrance overshoot');
+  replay.update(2, { starSeek: { fraction: 1, revision: 1 } });
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40', '10', '11']);
+  replay.update(3, { starSeek: { fraction: 0.5, revision: 2 } });
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40']);
+  replay.frame(3_000);
+  const progress = replay.messages.findLast(message => message.type === 'starHistory');
+  assert.equal(progress.fraction, 0.5);
+  assert.equal(progress.count, 1);
+  assert.equal(progress.seekRevision, 2);
+  assert.equal(replay.props.get('graphData').nodes[1], first);
+  assert.equal(replay.calls.filter(([name]) => name === 'graphData').length, 1);
+  replay.props.get('onNodeClick')(replay.props.get('graphData').nodes.at(-1));
+  assert.equal(replay.messages.some(message => message.type === 'select'), false);
+  replay.props.get('onNodeClick')(first);
+  assert.equal(replay.messages.at(-1).id, '40');
+  replay.window.followGraph.destroy();
+  assert.equal(replay.frames.size, 0);
+});
+
+test('star replay reports a blank click to dismiss detail and ignores the account node', () => {
+  const replay = renderer({ reduced: true });
+  replay.update(1, starData());
+  paintStarRoot(replay);
+  replay.update(2, { starSeek: { fraction: 1, revision: 1 } });
+  const [account, first, second] = replay.props.get('graphData').nodes;
+  const clickNode = replay.props.get('onNodeClick');
+
+  clickNode(first);
+  clickNode(account);
+  clickNode(second);
+  replay.props.get('onBackgroundClick')();
+
+  assert.deepEqual(
+    replay.messages.filter(message => message.type === 'select').map(message => message.id),
+    [first.id, second.id, null]
+  );
+  replay.window.followGraph.destroy();
+});
+
+test('closing the native star detail clears the canvas selection and allows the same node to reopen', () => {
+  const replay = renderer({ reduced: true });
+  replay.update(1, starData());
+  const [, repo] = replay.props.get('graphData').nodes;
+  const click = replay.props.get('onNodeClick');
+  const showsAvatarWhenZoomedOut = () => {
+    const start = replay.calls.length;
+    replay.props.get('nodeCanvasObject')(repo, replay.canvasContext, 0.1);
+    return replay.calls.slice(start).some(([name]) => name === 'drawImage');
+  };
+
+  click(repo);
+  replay.update(2, { selected: repo.id, selectionRevision: 1 });
+  assert.ok(showsAvatarWhenZoomedOut(), 'the selected repository draws its avatar instead of a dot');
+  replay.update(3, { selected: null, selectionRevision: 2 });
+  assert.equal(showsAvatarWhenZoomedOut(), false);
+  click(repo);
+  assert.ok(showsAvatarWhenZoomedOut());
+  assert.deepEqual(replay.messages.filter(message => message.type === 'select').map(message => message.id),
+    [repo.id, repo.id]);
+  replay.window.followGraph.destroy();
+});
+
+test('star arrivals start ripples three seconds apart without a cap per replay', () => {
+  const replay = renderer({ reduced: false });
+  replay.update(1, starDataWithCount(360));
+  paintStarRoot(replay);
+  const overlay = replay.canvases[0];
+  assert.equal(overlay.width, 0);
+
+  replay.frame(34);
+  replay.frame(100);
+  const outerRadius = () => replay.calls.findLast(([name]) => name === 'createRadialGradient').at(-1);
+  const firstRadius = outerRadius();
+  assert.equal(overlay.width, 1200);
+  const firstCount = visibleStarIDs(replay).length;
+  assert.ok(replay.calls.some(([name, offset]) => name === 'addColorStop' && offset > 0 && offset < 1));
+
+  replay.frame(170);
+  assert.ok(visibleStarIDs(replay).length > firstCount);
+  assert.ok(outerRadius() > firstRadius, 'the next arrival does not restart the expanding ripple');
+  replay.frame(500);
+  assert.equal(overlay.width, 0, 'a completed ripple releases its backing canvas');
+
+  replay.frame(2_200);
+  assert.equal(overlay.width, 0, 'arrivals before the minimum interval do not restart the wave');
+  replay.frame(34);
+  assert.equal(overlay.width, 1200);
+  for (let wave = 3; wave <= 4; wave++) {
+    replay.frame(800);
+    assert.equal(overlay.width, 0);
+    replay.frame(2_200);
+    assert.equal(overlay.width, 1200, `wave ${wave} starts on a new arrival`);
+  }
+  replay.update(2, { starSeek: { fraction: 0.5, revision: 1 } });
+  assert.equal(overlay.width, 0);
+  replay.frame(1_000);
+  assert.equal(overlay.width, 0);
+  replay.window.followGraph.destroy();
+});
+
+test('star hover eases in and out, reverses from the current size and leaves picking stable', () => {
+  const replay = renderer({ reduced: false });
+  replay.update(1, starData());
+  paintStarRoot(replay);
+  replay.update(2, { starSeek: { fraction: 1, revision: 1 } });
+  const [, first, second] = replay.props.get('graphData').nodes;
+  const hover = replay.props.get('onNodeHover');
+  const width = node => {
+    replay.props.get('nodeCanvasObject')(node, replay.canvasContext, 1);
+    return replay.calls.findLast(([name]) => name === 'drawImage')[4];
+  };
+  const firstWidth = width(first), secondWidth = width(second);
+  hover(first);
+  assert.equal(width(first), firstWidth);
+  replay.frame(60);
+  const growing = width(first);
+  assert.ok(growing > firstWidth && growing < firstWidth * 1.15);
+
+  hover(second);
+  assert.equal(width(first), growing, 'moving directly between nodes does not snap the old size');
+  replay.frame(75);
+  assert.ok(width(first) > firstWidth && width(first) < growing);
+  assert.ok(width(second) > secondWidth && width(second) < secondWidth * 1.15);
+  hover(first);
+  replay.frame(150);
+  assert.equal(width(first), firstWidth * 1.15);
+  assert.equal(width(second), secondWidth);
+  replay.props.get('nodePointerAreaPaint')(first, '#123456', replay.canvasContext, 1);
+  assert.equal(replay.calls.findLast(([name]) => name === 'arc')[3], first.radius);
+
+  hover(null);
+  replay.frame(75);
+  assert.ok(width(first) > firstWidth && width(first) < firstWidth * 1.15);
+  replay.frame(75);
+  assert.equal(width(first), firstWidth);
+  assert.equal(replay.frames.size, 0);
+
+  hover(first);
+  replay.frame(75);
+  replay.update(3, { reduceMotion: true });
+  assert.equal(width(first), firstWidth);
+  assert.equal(replay.frames.size, 0);
+  assert.ok(!replay.messages.some(message => message.type === 'select'));
+  replay.window.followGraph.destroy();
+});
+
+test('star list hover switches and clears the node without selecting it or moving the camera', () => {
+  for (const reduced of [false, true]) {
+    const replay = renderer({ reduced });
+    replay.update(1, starData());
+    paintStarRoot(replay);
+    replay.update(2, { starSeek: { fraction: 1, revision: 1 } });
+    const [, first, second, third] = replay.props.get('graphData').nodes;
+    const hover = replay.props.get('onNodeHover');
+    const paintedWidth = (node, scale = 1) => {
+      const start = replay.calls.length;
+      replay.props.get('nodeCanvasObject')(node, replay.canvasContext, scale);
+      return replay.calls.slice(start).findLast(([name]) => name === 'drawImage')?.[4];
+    };
+
+    replay.calls.length = 0;
+    replay.update(3, { starListHover: first.id });
+    hover(second);
+    hover(null);
+    replay.frame(150);
+    assert.ok(paintedWidth(first, 0.1), 'list hover draws the emphasized avatar while zoomed out');
+    assert.equal(paintedWidth(first), 2 * first.radius * (reduced ? 1 : 1.15));
+    assert.equal(paintedWidth(second, 0.1), undefined);
+
+    replay.update(4, { starListHover: second.id });
+    replay.frame(150);
+    assert.equal(paintedWidth(first, 0.1), undefined);
+    assert.ok(paintedWidth(second, 0.1));
+    replay.update(5, { starListHover: null });
+    replay.frame(150);
+    assert.equal(paintedWidth(second, 0.1), undefined);
+    assert.ok(!replay.calls.some(([name]) => ['graphData', 'zoom', 'centerAt'].includes(name)));
+    assert.ok(!replay.messages.some(message => message.type === 'select'));
+
+    replay.update(6, { starSeek: { fraction: 0.5, revision: 2 }, starListHover: third.id });
+    replay.frame(150);
+    assert.equal(paintedWidth(third, 0.1), undefined);
+    replay.window.followGraph.destroy();
+  }
+});
+
+test('star list focus centers an arrived node, keeps a closer zoom and disables auto fit', () => {
+  for (const reduced of [false, true]) {
+    const replay = renderer({ reduced });
+    replay.update(1, starData());
+    paintStarRoot(replay);
+    replay.frame();
+    const first = replay.props.get('graphData').nodes[1];
+    const focusZoom = Math.max(16 / first.radius, replay.props.get('zoom'));
+
+    replay.calls.length = 0;
+    replay.update(2, { focus: first.id });
+    assert.deepEqual(replay.calls.findLast(([name]) => name === 'centerAt'),
+      ['centerAt', first.x, first.y, reduced ? 0 : 300]);
+    assert.deepEqual(replay.calls.findLast(([name]) => name === 'zoom'),
+      ['zoom', focusZoom, reduced ? 0 : 300]);
+
+    replay.frame(1_000);
+    assert.equal(replay.calls.findLast(([name]) => name === 'zoom')?.[1], focusZoom);
+
+    replay.update(3, { focus: replay.props.get('graphData').nodes.at(-1).id });
+    const focusedX = replay.calls.findLast(([name]) => name === 'centerAt').at(1);
+    replay.update(4, { focus: 'hidden' });
+    assert.equal(replay.calls.findLast(([name]) => name === 'centerAt').at(1), focusedX);
+    replay.window.followGraph.destroy();
+  }
+});
+
+test('a star search can seek and locate a future repository in the same update', () => {
+  const replay = renderer({ reduced: false });
+  replay.update(1, starData());
+  paintStarRoot(replay);
+  const middle = replay.props.get('graphData').nodes[2];
+  assert.ok(!visibleStarIDs(replay).includes(middle.id));
+
+  replay.update(2, { starSeek: { fraction: middle.position, revision: 1 }, focus: middle.id });
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40', '10']);
+  assert.deepEqual(replay.calls.findLast(([name]) => name === 'centerAt'),
+    ['centerAt', middle.x, middle.y, 300]);
+  replay.frame(2_000);
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40', '10']);
+  assert.ok(!replay.messages.some(message => message.type === 'select'));
+  replay.window.followGraph.destroy();
+});
+
+test('the located star paints its full name and avatar above neighbors until cleared', () => {
+  const replay = renderer({ reduced: true });
+  replay.update(1, starData());
+  const [account, first, second, third] = replay.props.get('graphData').nodes;
+  const paint = () => {
+    const scale = replay.graph.zoom();
+    replay.calls.length = 0;
+    replay.props.get('onRenderFramePre')(replay.canvasContext, scale);
+    const drawNode = replay.props.get('nodeCanvasObject');
+    for (const node of [account, first, second, third].filter(replay.props.get('nodeVisibility'))) {
+      drawNode(node, replay.canvasContext, scale);
+    }
+    const overlayStart = replay.calls.length;
+    replay.props.get('onRenderFramePost')(replay.canvasContext, scale);
+    return replay.calls.slice(overlayStart);
+  };
+  const repoNames = calls => calls.filter(([call, label]) => call === 'fillText' && label.includes('/'))
+    .map(([, label]) => label);
+
+  replay.update(2, { focus: first.id, starListHover: first.id });
+  replay.update(3, { starListHover: null });
+  replay.props.get('onNodeHover')(second);
+  const overlay = paint();
+  assert.deepEqual(repoNames(overlay), [first.name]);
+  assert.equal(overlay.filter(([call]) => call === 'drawImage').length, 1);
+  const avatars = replay.calls.filter(([call]) => call === 'drawImage');
+  assert.equal(avatars.length, 4);
+  assert.deepEqual(overlay.findLast(([call]) => call === 'arc').slice(1, 3), [first.x, first.y]);
+  assert.ok(!replay.messages.some(message => message.type === 'select'));
+
+  replay.update(4, { focus: third.id });
+  assert.deepEqual(repoNames(paint()), [third.name]);
+  replay.props.get('onBackgroundClick')();
+  assert.deepEqual(repoNames(paint()), []);
+  replay.update(5, { focus: third.id });
+  assert.deepEqual(repoNames(paint()), [third.name]);
+  replay.update(6, { starSeek: { fraction: 0.75, revision: 1 } });
+  assert.deepEqual(repoNames(paint()), []);
+  replay.window.followGraph.destroy();
+});
+
+test('star nodes keep dragged positions, the center stays fixed and dragging does not select', () => {
+  const replay = renderer({ reduced: true });
+  replay.update(1, starData());
+  paintStarRoot(replay);
+  replay.update(2, { starSeek: { fraction: 1, revision: 1 } });
+  const [account, first] = replay.props.get('graphData').nodes;
+  const drag = replay.props.get('onNodeDrag');
+  const dragEnd = replay.props.get('onNodeDragEnd');
+
+  assert.equal(replay.props.get('enableNodeDrag'), true);
+  drag(first);
+  first.x += 7;
+  first.y -= 4;
+  dragEnd(first);
+  assert.equal(first.fx, first.x);
+  assert.equal(first.fy, first.y);
+
+  drag(account);
+  account.x += 3;
+  account.y -= 2;
+  dragEnd(account);
+  assert.equal(account.fx, 0);
+  assert.equal(account.fy, 0);
+  assert.equal(account.x, 0);
+  assert.equal(account.y, 0);
+
+  replay.frame(60);
+  replay.props.get('onNodeClick')(first);
+  assert.equal(replay.messages.some(message => message.type === 'select'), false);
+  replay.window.followGraph.destroy();
+});
+
+test('star dragging pushes nearby arrived nodes and leaves the account and other nodes in place', () => {
+  for (const reduced of [false, true]) {
+    const replay = renderer({ reduced });
+    replay.update(1, starDataWithCount(5));
+    paintStarRoot(replay);
+    replay.update(2, { starSeek: { fraction: 0.75, revision: 1 } });
+    const [account, dragged, neighbor, next, distant, hidden] = replay.props.get('graphData').nodes;
+    const position = (node, x, y = 100) => Object.assign(node, { x, y, fx: x, fy: y });
+    position(dragged, 150);
+    position(neighbor, 200);
+    position(next, neighbor.x + neighbor.radius + next.radius + 4.25);
+    position(distant, 600);
+    position(hidden, 199);
+    const nextStart = next.x;
+
+    position(dragged, 195);
+    replay.props.get('onNodeDrag')(dragged);
+    assert.ok(neighbor.x > 200, 'the closest node yields during the gesture');
+    replay.props.get('onNodeDragEnd')(dragged);
+    const releaseX = neighbor.x;
+    for (let frame = 0; frame < 24; frame++) replay.frame();
+    assert.ok(reduced || neighbor.x > releaseX, 'overlap continues settling after release');
+    assert.ok(next.x > nextStart, 'a second neighbor yields in the dense cluster');
+    assert.ok(Math.hypot(dragged.x - neighbor.x, dragged.y - neighbor.y) >
+      dragged.radius + neighbor.radius, 'the avatars separate');
+    assert.equal(neighbor.fx, neighbor.x);
+    assert.equal(next.fx, next.x);
+    assert.equal(dragged.x, 195);
+    assert.equal(dragged.fx, 195);
+    assert.equal(distant.x, 600);
+    assert.equal(hidden.x, 199);
+    assert.equal(account.x, 0);
+    assert.equal(account.y, 0);
+    assert.equal(replay.frames.size, 0);
+    replay.window.followGraph.destroy();
+  }
+});
+
+test('star ripples clear when the window deactivates or Reduce Motion is enabled', () => {
+  for (const change of [{ active: false }, { reduceMotion: true }]) {
+    const replay = renderer({ reduced: false });
+    replay.update(1, starData());
+    paintStarRoot(replay);
+    replay.frame();
+    replay.frame();
+    const overlay = replay.canvases[0];
+    assert.equal(overlay.width, 1200);
+    replay.update(2, change);
+    assert.equal(overlay.width, 0);
+    assert.equal(replay.frames.size, 0);
+    replay.window.followGraph.destroy();
+  }
+});
+
+test('star replay excludes inactive time and Reduce Motion shows the same complete set', () => {
+  const replay = renderer({ reduced: false });
+  replay.update(1, starData());
+  paintStarRoot(replay);
+  replay.frame(150);
+  const before = replay.messages.at(-1);
+  replay.update(2, { active: false });
+  replay.frame(10_000);
+  assert.equal(replay.messages.at(-1), before);
+  replay.update(3, { active: true });
+  replay.frame(34);
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40']);
+  replay.update(4, { reduceMotion: true });
+  assert.deepEqual(visibleStarIDs(replay), ['1', '40', '10', '11']);
+  assert.equal(replay.messages.at(-1).fraction, 1);
+  assert.equal(replay.frames.size, 0);
+  replay.window.followGraph.destroy();
+});
+
+test('a large star snapshot fits as it grows and reaches the final count without reloading the graph', () => {
+  const total = 2_109;
+  const replay = renderer({ reduced: false });
+  replay.update(1, starDataWithCount(total));
+  paintStarRoot(replay);
+  const initialZoom = replay.props.get('zoom');
+  replay.frame(16_000);
+  assert.ok(replay.props.get('zoom') < initialZoom);
+  assert.equal(visibleStarIDs(replay).length, Math.floor((total - 1) / 2) + 2);
+  replay.frame(16_000);
+  assert.equal(visibleStarIDs(replay).length, total + 1);
+  assert.equal(replay.messages.findLast(message => message.type === 'starHistory').count, total);
+  assert.equal(replay.calls.filter(([name]) => name === 'graphData').length, 1);
+  replay.window.followGraph.destroy();
+});
+
+test('star positions are repeatable, irregular and spaced around the account', () => {
+  const entries = starDataWithCount(700).nodes.slice(1);
+  const playback = new StarHistoryPlayback(entries);
+  const opening = starDataWithCount(30).nodes.slice(1);
+  new StarHistoryPlayback(opening);
+  const positions = nodes => nodes.map(node => [node.x, node.y, node.radius]);
+  assert.deepEqual(positions(entries.slice(0, opening.length)), positions(opening));
+  const angles = opening.map(node => Math.atan2(node.y, node.x / starHistoryAspect));
+  const angularSteps = angles.slice(1).map((angle, index) =>
+    ((angle - angles[index] + 2 * Math.PI) % (2 * Math.PI)).toFixed(2));
+  assert.ok(new Set(angularSteps).size > 15);
+  assert.ok(Math.min(...opening.map(node => Math.hypot(node.x, node.y))) < 60);
+
+  playback.seek(1);
+  let smallestGap = Infinity;
+  for (const [index, node] of entries.entries()) {
+    assert.ok(Math.hypot(node.x / starHistoryAspect, node.y) + node.radius <= playback.extent);
+    assert.ok(Math.hypot(node.x, node.y) >= starHistoryRootRadius + node.radius);
+    for (let otherIndex = 0; otherIndex < index; otherIndex++) {
+      const other = entries[otherIndex];
+      const distance = Math.hypot(node.x - other.x, node.y - other.y);
+      smallestGap = Math.min(smallestGap, distance - node.radius - other.radius);
+    }
+  }
+  assert.ok(smallestGap >= 4 - 1e-9);
+  const halfWidth = Math.max(...entries.map(node => Math.abs(node.x) + node.radius));
+  const halfHeight = Math.max(...entries.map(node => Math.abs(node.y) + node.radius));
+  assert.ok(halfWidth / halfHeight > 1.5 && halfWidth / halfHeight < 1.9);
+});
+
 /** Record the public component API so tests can drive the same callbacks as WebKit. */
-function renderer({ reduced = true } = {}) {
+function renderer({ reduced = true, width = 1200, height = 800 } = {}) {
   const props = new Map(), calls = [], messages = [], images = [], canvases = [], timers = new Map(), frames = new Map();
   let nextTimer = 0;
   let clock = 1000;
@@ -26,11 +537,20 @@ function renderer({ reduced = true } = {}) {
     addEventListener(name, fn) { this.listeners.set(name, fn); },
     removeEventListener(name) { this.listeners.delete(name); }
   });
-  const canvasContext = new Proxy({}, { get: (_, key) => (...args) => calls.push([key, ...args]) });
+  const canvasContext = new Proxy({}, { get: (_, key) => (...args) => {
+    calls.push([key, ...args]);
+    if (key === 'measureText') return { width: args[0].length * 8 };
+    if (key === 'createRadialGradient') {
+      return { addColorStop: (...stops) => calls.push(['addColorStop', ...stops]) };
+    }
+  } });
   const container = target(), document = { ...target(), hidden: false,
     getElementById: () => container,
     createElement: () => {
-      const canvas = { style: {}, getContext: () => canvasContext, remove() {} };
+      const canvas = {
+        style: {}, getContext: () => canvasContext, remove() {},
+        getBoundingClientRect: () => ({ left: 0, top: 0 })
+      };
       canvases.push(canvas);
       return canvas;
     }
@@ -44,7 +564,10 @@ function renderer({ reduced = true } = {}) {
         if (name === 'centerAt' && !args.length) return center;
         if (name === 'zoom' && !args.length) return zoom;
         if (name === 'graph2ScreenCoords') return {
-          x: 600 + (args[0] - center.x) * zoom, y: 400 + (args[1] - center.y) * zoom
+          x: width / 2 + (args[0] - center.x) * zoom, y: height / 2 + (args[1] - center.y) * zoom
+        };
+        if (name === 'screen2GraphCoords') return {
+          x: (args[0] - width / 2) / zoom + center.x, y: (args[1] - height / 2) / zoom + center.y
         };
         if (!args.length && ['nodeCanvasObject', 'nodePointerAreaPaint', 'linkColor',
           'linkWidth', 'linkDirectionalArrowLength'].includes(name)) return props.get(name);
@@ -61,7 +584,7 @@ function renderer({ reduced = true } = {}) {
   } } };
   vm.runInNewContext(source, {
     require: name => name === 'force-graph' ? function () { return graph; } : forces,
-    window, document, innerWidth: 1200, innerHeight: 800, URL, performance: { now: () => clock },
+    window, document, innerWidth: width, innerHeight: height, URL, performance: { now: () => clock },
     requestAnimationFrame: fn => { frames.set(++nextTimer, fn); return nextTimer; },
     cancelAnimationFrame: id => frames.delete(id),
     setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
@@ -1092,4 +1615,136 @@ test('settled flow redraws only its transparent overlay and follows Retina zoom 
   r.window.followGraph.destroy();
   assert.equal(canvas.width, 0);
   assert.equal(canvas.height, 0);
+});
+
+const bundledLogo = 'file:///Starcat.app/Contents/Resources/starcat-appstore-r.png';
+const membershipGraph = {
+  root: 'app:starcat', kind: 'tags', dark: true,
+  nodes: [
+    { id: 'app:starcat', kind: 'app', name: 'Starcat', glyph: bundledLogo },
+    { id: 'tag:a', kind: 'tag', name: 'Agent', color: '#0088aa', glyph: 'data:image/png;base64,AA==' },
+    { id: 'tag:b', kind: 'tag', name: 'RAG' },
+    { id: 'tag:z', kind: 'tag', name: '资料' },
+    { id: 'repo:1', kind: 'repo', name: 'example/project',
+      avatar: 'starcat-follow-avatar://cache/image?url=https%3A%2F%2Favatars.githubusercontent.com%2Fu%2F1' },
+    { id: 'repo:2', kind: 'repo', name: 'example/related' }
+  ],
+  links: [
+    ...['tag:a', 'tag:b', 'tag:z'].map(target => ({ source: 'app:starcat', target })),
+    { source: 'tag:a', target: 'repo:1' },
+    { source: 'tag:b', target: 'repo:1' },
+    { source: 'tag:b', target: 'repo:2' }
+  ]
+};
+const visible = r => r.props.get('graphData');
+const ids = r => Array.from(visible(r).nodes, node => node.id);
+const paintVisible = r => {
+  for (const node of visible(r).nodes) r.props.get('nodeCanvasObject')(node, r.canvasContext, 1);
+  r.props.get('onRenderFramePost')(r.canvasContext, 1);
+};
+
+test('app icon paints alone before tags enter with the same cadence and parent placement as followers', () => {
+  const r = renderer({ reduced: false });
+  r.update(1, structuredClone(membershipGraph));
+  assert.deepEqual(ids(r), ['app:starcat']);
+  r.frame(600);
+  paintVisible(r);
+  assert.ok(!r.messages.some(message => message.type === 'presented'));
+  assert.deepEqual(ids(r), ['app:starcat']);
+  const [anchor] = visible(r).nodes;
+  assert.deepEqual([anchor.x, anchor.y, anchor.fx, anchor.fy], [0, 0, 0, 0]);
+  const [logo] = r.images;
+  assert.equal(logo.src, bundledLogo);
+  logo.onload();
+  paintVisible(r);
+  assert.ok(r.messages.some(message => message.type === 'presented'));
+  const [, surface, , , diameter] = r.calls.findLast(([name]) => name === 'drawImage');
+  assert.ok(surface.width >= diameter * r.props.get('maxZoom') * 2,
+    'the bundled logo retains enough pixels for maximum zoom on a Retina display');
+  assert.ok(r.calls.some(([name, value]) => name === 'fillText' && value === 'Starcat'));
+  assert.ok(!r.calls.some(([name, ticks]) => name === 'cooldownTicks' && ticks === 0));
+
+  const follow = renderer({ reduced: false });
+  follow.update(1, r.data(4));
+  for (const interval of [44, 34, 34, 34, 34]) {
+    r.frame(interval);
+    follow.frame(interval);
+    assert.equal(ids(r).filter(id => !id.startsWith('repo:')).length, ids(follow).length);
+  }
+  const tag = visible(r).nodes.find(node => node.id === 'tag:a');
+  assert.ok(Math.abs(Math.hypot(tag.x, tag.y) - (anchor.radius + 24)) < 0.0001);
+  assert.notEqual(tag.x, tag.fx);
+  assert.deepEqual(ids(r).slice(0, 4), ['app:starcat', 'tag:a', 'tag:b', 'tag:z']);
+  r.update(2, { root: membershipGraph.root, reduceMotion: true });
+  assert.equal(visible(r).nodes.length, 6);
+  assert.equal(visible(r).links.length, 6);
+  assert.equal(r.frames.size, 0);
+  r.window.followGraph.destroy();
+  follow.window.followGraph.destroy();
+});
+
+test('more uses the shared reveal pump, retains the camera and reports only admitted tag memberships', () => {
+  const r = renderer({ reduced: false });
+  r.update(1, structuredClone(membershipGraph));
+  r.images[0].onload();
+  paintVisible(r);
+  for (let frame = 0; frame < 30; frame++) r.frame();
+  r.props.get('onEngineTick')();
+  const [root, tag] = visible(r).nodes;
+  const count = () => r.messages.findLast(message => message.type === 'progress').selectedCount;
+  r.update(2, { root: membershipGraph.root, selected: 'tag:a', selectionRevision: 1 });
+  assert.equal(count(), 1);
+  r.graph.centerAt(19, 20).zoom(1.7);
+  const expanded = structuredClone(membershipGraph);
+  expanded.links.push({ source: 'tag:a', target: 'repo:2' }); // already visible under tag:b
+  for (let index = 3; index <= 51; index++) {
+    const id = `repo:${index}`;
+    expanded.nodes.push({ id, kind: 'repo', name: `sample/${index}` });
+    expanded.links.push({ source: 'tag:a', target: id });
+  }
+  r.update(3, expanded);
+  assert.equal(count(), 2);
+  assert.equal(ids(r).length, 6);
+  r.frame(46);
+  assert.ok(count() > 2 && count() < 51);
+  assert.equal(visible(r).nodes[0], root);
+  assert.equal(visible(r).nodes.find(node => node.id === tag.id), tag);
+  const child = visible(r).nodes.find(node => node.id === 'repo:3');
+  assert.ok(Math.abs(Math.hypot(child.x - tag.x, child.y - tag.y) - (tag.radius + 24)) < 0.0001);
+  r.props.get('onEngineTick')();
+  assert.deepEqual([r.graph.centerAt().x, r.graph.centerAt().y, r.graph.zoom()], [19, 20, 1.7]);
+  for (let frame = 0; frame < 110; frame++) r.frame();
+  assert.equal(count(), 51);
+  assert.equal(r.frames.size, 0);
+  r.window.followGraph.destroy();
+});
+
+test('click reports selection, emphasizes only direct memberships, and deselection clears it', () => {
+  const r = renderer();
+  r.update(1, structuredClone(membershipGraph));
+  const data = visible(r), repo = data.nodes.find(node => node.id === 'repo:1');
+  const [appToA,,, aToOne, bToOne, bToTwo] = data.links;
+  const color = r.props.get('linkColor');
+  r.calls.length = 0;
+  r.props.get('onNodeClick')(repo);
+  assert.equal(color(aToOne), color(bToOne));
+  assert.notEqual(color(aToOne), color(bToTwo));
+  assert.equal(color(appToA), color(bToTwo));
+  assert.ok(!r.calls.some(([name]) => name === 'graphData' || name === 'centerAt'));
+  assert.equal(r.messages.findLast(message => message.type === 'select').id, 'repo:1');
+  r.props.get('onBackgroundClick')();
+  assert.equal(color(aToOne), color(bToTwo));
+  assert.equal(r.messages.findLast(message => message.type === 'select').id, null);
+  r.window.followGraph.destroy();
+});
+
+test('tag search can select and locate a queued repository together with its parent', () => {
+  const r = renderer({ reduced: false });
+  r.update(1, structuredClone(membershipGraph));
+  r.update(2, { root: membershipGraph.root, selected: 'repo:2', focus: 'repo:2' });
+  r.props.get('onEngineTick')();
+  assert.deepEqual(ids(r), ['app:starcat', 'tag:b', 'repo:2']);
+  const target = visible(r).nodes.find(node => node.id === 'repo:2');
+  assert.deepEqual([r.graph.centerAt().x, r.graph.centerAt().y], [target.x, target.y]);
+  r.window.followGraph.destroy();
 });

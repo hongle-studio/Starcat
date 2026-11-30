@@ -119,8 +119,8 @@ actor ShareAPI {
     }
 
     /// 在 AI 工作开始前读取已有链接；服务地址参与身份，不跨自定义后端复用。
-    func cachedRepoShare(fullName: String) -> ShareCreateResponse? {
-        let key = repoShareKey(fullName: fullName)
+    func cachedRepoShare(fullName: String, repositoryID: Int64? = nil) -> ShareCreateResponse? {
+        let key = repoShareKey(fullName: fullName, repositoryID: repositoryID)
         if let cached = repoShares[key], cached.isReusable() { return cached }
         let file = repoShareDirectory.appendingPathComponent(key + ".json")
         guard let bytes = try? Data(contentsOf: file),
@@ -134,15 +134,34 @@ actor ShareAPI {
     }
 
     /// 统计数字与摘要语言变化不改变链接身份，已创建的分享始终复用原公开快照。
-    private func repoShareKey(fullName: String) -> String {
-        let identity = baseURL.absoluteString + "|" + fullName.lowercased()
+    private func repoShareKey(fullName: String, repositoryID: Int64?) -> String {
+        let repositoryIdentity = repositoryID.map { "github-id:\($0)" } ?? fullName.lowercased()
+        let identity = baseURL.absoluteString + "|" + repositoryIdentity
         return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     /// 复用本地记录并合并同一仓库正在提交的请求，避免多窗口重复发布。
     func shareRepo(request: ShareRepoRequest) async throws -> ShareCreateResponse {
-        if let cached = cachedRepoShare(fullName: request.repo.fullName) { return cached }
-        let key = repoShareKey(fullName: request.repo.fullName)
+        try await publishRepoShare(request: request, reusesCachedShare: true)
+    }
+
+    /// 显式重建公开分享页。
+    ///
+    /// 该路径必须绕过本地缓存并覆盖同一仓库身份下的长期记录；旧公开 URL 仍由服务端保留。
+    /// 并发调用若已有同仓请求在途，则复用在途请求，避免一次点击产生多个远端快照。
+    func recreateRepoShare(request: ShareRepoRequest) async throws -> ShareCreateResponse {
+        try await publishRepoShare(request: request, reusesCachedShare: false)
+    }
+
+    private func publishRepoShare(
+        request: ShareRepoRequest,
+        reusesCachedShare: Bool
+    ) async throws -> ShareCreateResponse {
+        if reusesCachedShare,
+           let cached = cachedRepoShare(fullName: request.repo.fullName, repositoryID: request.repo.repositoryID) {
+            return cached
+        }
+        let key = repoShareKey(fullName: request.repo.fullName, repositoryID: request.repo.repositoryID)
         if let pending = repoShareTasks[key] { return try await pending.value }
         let serviceURL = baseURL
         let credential = apiKey

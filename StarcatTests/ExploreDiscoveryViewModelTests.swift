@@ -203,7 +203,7 @@ struct ExploreDiscoveryViewModelTests {
     }
 
     @Test("发现子分类切换复用会话 bulk，不重复读取缓存或请求远端")
-    func categorySwitchReusesInMemoryBulk() async {
+    func categorySwitchReusesInMemoryBulk() async throws {
         let repository = FakeDiscoveryRepository()
         await repository.enqueueBulk(Self.makeBulkResult(repos: [
             Self.makeRepo(
@@ -233,6 +233,7 @@ struct ExploreDiscoveryViewModelTests {
         )
         let firstCacheReads = await repository.cachedBulkCount()
         let firstFetches = await repository.fetchBulkCount()
+        let popularQuery = try #require(viewModel.publishedQueryIdentity)
 
         await viewModel.reload(
             repository: repository,
@@ -247,6 +248,7 @@ struct ExploreDiscoveryViewModelTests {
         #expect(await repository.cachedBulkCount() == firstCacheReads)
         #expect(await repository.fetchBulkCount() == firstFetches)
         #expect(viewModel.repos.count == 1)
+        #expect(viewModel.presentationRepos(for: popularQuery)?.map(\.fullName) == ["catalog/popular"])
 
         let derivationsAfterAB = viewModel.localDerivationCountForTesting
         await viewModel.reload(
@@ -576,11 +578,12 @@ struct ExploreDiscoveryViewModelTests {
         #expect(model.nextPage == nil)
         await model.reload(repository: repository, mode: .popular, language: nil, topic: nil, platform: nil, sort: .popular, licenseFilter: RepoLicenseFilter(["GPL-3.0"]))
         #expect(model.total == 25)
+        #expect(model.repos.count == 20)
         #expect(model.repos.allSatisfy { $0.licenseSpdx == "GPL-3.0" })
         let derivations = model.localDerivationCountForTesting
         await model.reload(repository: repository, mode: .popular, language: nil, topic: nil, platform: nil, sort: .popular, licenseFilter: selection)
         #expect(model.total == 25)
-        #expect(model.repos.count == 20, "回切恢复首屏，不沿用另一条件的分页")
+        #expect(model.repos.count == 25, "回切恢复该条件自己的已加载范围")
         #expect(model.localDerivationCountForTesting == derivations)
         #expect(await repository.fetchPageCount() == 0)
         #expect(await repository.fetchBulkCount() == 0)
@@ -684,8 +687,23 @@ struct ExploreDiscoveryViewModelTests {
         #expect(viewModel.repos.count == 25)
         #expect(viewModel.nextPage == nil)
 
+        let refreshedRepo = Self.makeRepo(
+            repoID: 326,
+            owner: "swr",
+            name: "refreshed",
+            language: "Swift",
+            stars: 1,
+            popularityScore: 1,
+            discoveryScore: 1
+        )
+        await repository.enqueueBulk(Self.makeBulkResult(repos: Array(repos.dropLast()) + [refreshedRepo]))
         await repository.resumeBulkFetch()
         await reloadTask.value
+
+        #expect(viewModel.repos.count == 25)
+        #expect(viewModel.repos.contains(refreshedRepo))
+        #expect(viewModel.nextPage == nil)
+        #expect(viewModel.cacheWarning == nil)
     }
 
     @Test("新发布列表只展示 new_releases 归属仓库")

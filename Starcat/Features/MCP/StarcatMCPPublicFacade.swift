@@ -8,6 +8,7 @@
 
 import CryptoKit
 import Foundation
+import GRDB
 import MCP
 
 /// 弱持依赖容器避免容器 → MCP facade → 容器成环；任务切号屏障由 AppDependencies 调用。
@@ -15,13 +16,31 @@ import MCP
 final class StarcatMCPPublicFacade {
     private weak var dependencies: AppDependencies?
     private weak var facade: StarcatMCPFacade?
-    let tasks = StarcatMCPTaskStore()
+    let tasks: StarcatMCPTaskStore
     private var sessionChanging = false
     /// 导出只返回随机身份；分块读取 App 生成的文件，不接受客户端提供本机文件路径。
     var diagnosticExports: [String: (url: URL, createdAt: Date)] = [:]
     var agentExecutions: [String: AgentWorkspaceViewModel] = [:]
 
-    init(dependencies: AppDependencies, facade: StarcatMCPFacade) {
+    private let database: any DatabaseManaging
+    private let signedInUserID: () -> Int64?
+    private let xProjects: StarcatMCPXProjectsOperations?
+
+    /// 标签查询只依赖当前身份和数据库，隔离库可以经过相同的账户校验与读取路径。
+    /// 隔离库场景不传 tasks，使用独立任务存储；let 属性只能在 designated init 初始化。
+    init(database: any DatabaseManaging, signedInUserID: @escaping () -> Int64?,
+         tasks: StarcatMCPTaskStore = StarcatMCPTaskStore(), xProjects: StarcatMCPXProjectsOperations? = nil) {
+        self.database = database
+        self.signedInUserID = signedInUserID
+        self.tasks = tasks
+        self.xProjects = xProjects
+    }
+
+    convenience init(dependencies: AppDependencies, facade: StarcatMCPFacade) {
+        // 界面启动的评估与公共调用共享任务身份及切号屏障。
+        self.init(database: dependencies.database,
+                  signedInUserID: { [weak dependencies] in dependencies?.authSession.state.user?.id },
+                  tasks: dependencies.publicMCPTasks, xProjects: StarcatMCPXProjectsOperations(store: dependencies.xProjectsStore))
         self.dependencies = dependencies
         self.facade = facade
     }
@@ -57,7 +76,23 @@ final class StarcatMCPPublicFacade {
     /// 输入结构由 Registry 校验；此处继续验证 selector、账号范围和每次执行的真实权限。
     func call(name: String, arguments: [String: Value]) async throws -> Value {
         try requireReadySession()
+        switch name {
+        case "get_tag_graph", "list_repos_by_tags":
+            return try await tagGraphRead(name, arguments: arguments)
+        case "get_x_projects_catalog", "list_x_projects", "get_x_project_sources", "refresh_x_projects_catalog",
+             "list_x_projects_following", "update_x_projects_following":
+            guard let xProjects else { throw StarcatMCPError.unsupported("X Projects is unavailable.") }
+            if let dependencies, ["refresh_x_projects_catalog", "update_x_projects_following"].contains(name) {
+                try StarcatMCPAccess.requireWrite(dependencies.settings)
+            }
+            return try await xProjects.call(name, arguments: arguments, tasks: tasks)
+        default: break
+        }
         guard let app = dependencies else { throw StarcatMCPError.unsupported("App services are unavailable.") }
+        if let spec = StarcatMCPPublicCatalog.gistSpecs.first(where: { $0.name == name }) {
+            return try await StarcatMCPGistOperations(service: app.gistService, settings: app.settings, tasks: tasks)
+                .call(spec, arguments: arguments)
+        }
         if StarcatMCPPublicCatalog.specs.first(where: { $0.name == name })?.permission == "write" {
             try StarcatMCPAccess.requireWrite(app.settings)
         }
@@ -68,6 +103,9 @@ final class StarcatMCPPublicFacade {
         let offset = arguments["offset"]?.intValue ?? 0
         let dryRun = arguments["dry_run"]?.boolValue ?? true
         switch name {
+        case "list_annual_reports", "get_annual_report", "generate_annual_report", "get_public_annual_report",
+             "interpret_annual_report", "export_public_annual_report":
+            return try await annualReportOperation(name, arguments: arguments, service: app.annualReports)
         case "get_public_settings":
             return .object([
                 "channel": .string(DistributionChannel.current.rawValue),
@@ -81,9 +119,28 @@ final class StarcatMCPPublicFacade {
                 "secrets_included": .bool(false)
             ])
         case "list_ai_providers", "configure_ai_provider", "get_local_models", "install_local_model", "pause_local_model", "delete_local_model",
+             "list_skill_targets", "refresh_skills", "set_skill_assignment", "set_skill_assignments",
              "get_cache_statistics", "clear_cache", "list_managed_skills", "import_skill", "update_skill",
              "remove_skill", "check_skill_updates", "set_public_settings", "export_diagnostics", "read_export_chunk":
             return try await callLocalOperation(name: name, arguments: arguments, app: app)
+        case "get_skill_evaluation", "export_skill_evaluation", "start_skill_evaluation":
+            return try await callSkillEvaluation(name: name, arguments: arguments, app: app)
+        case "evaluate_system_one":
+            let input = try DecisionSystemOneInput.decode(from: .object(arguments))
+            if dryRun {
+                // 预览必须走与真实执行相同的协议校验，但绝不触碰引擎或模型加载。
+                let request = try input.evaluationRequest()
+                let questionCounts = Dictionary(grouping: request.questions.values, by: \.type.rawValue)
+                    .mapValues { Value.int($0.count) }
+                return preview(name, target: .object([
+                    "question_count": .int(request.questions.count),
+                    "question_types": .object(questionCounts),
+                    "asset_count": .int(request.assets?.count ?? 0),
+                    "uses_images": .bool(request.assets?.isEmpty == false)
+                ]))
+            }
+            let response = try await app.decisionSystemOneService.evaluate(input)
+            return try StarcatMCPJSON.value(response)
         case "get_task_status":
             return try tasks.status(id: arguments["task_id"]?.stringValue ?? "")
         case "get_task_result":
@@ -290,6 +347,46 @@ final class StarcatMCPPublicFacade {
                     ])
                 })
             ]))
+        case "deploy_repo_skill":
+            let repo = try await resolve(arguments, app: app)
+            guard let preset = arguments["agent"]?.stringValue.flatMap(RepoSkillTargetPreset.init(rawValue:)),
+                  let skill = try await app.repoSkillStore.cachedScan(for: repo)?.skills.first(where: {
+                      $0.id == arguments["skill_id"]?.stringValue && $0.commitSHA == arguments["commit_sha"]?.stringValue
+                  }), skill.installationIssue == nil
+            else { throw StarcatMCPError.invalidArguments("A loaded Skill, its fixed commit and an Agent preset are required.") }
+            let library = try SkillWorkspaceSceneCoordinator.shared.library()
+            let deployment = library.repositoryDeployment
+            let destination = RepoSkillDestination(preset: preset, url: preset.defaultURL)
+            let target = try await deployment.target(for: destination)
+            let mode = arguments["mode"]?.stringValue.flatMap(SkillAssignmentMode.init(rawValue:)) ?? .link
+            let installer = RepoSkillInstaller(downloader: app.repoSkillStore.downloader(for: repo))
+            if dryRun {
+                let existing = try await deployment.check(skill, destination: destination, installer: installer).state
+                let state = switch existing {
+                case .installed, .matched: "covered"
+                case .conflict: "conflict"
+                case .missing: "available"
+                }
+                return preview(name, target: .object([
+                    "skill_id": .string(skill.id), "commit_sha": .string(skill.commitSHA),
+                    "target": try StarcatMCPJSON.value(target), "mode": .string(mode.rawValue), "state": .string(state)
+                ]))
+            }
+            return try tasks.start(kind: name) {
+                let deployed = try await deployment.install(
+                    .init(repo: repo, skill: skill), destination: destination, mode: mode, installer: installer
+                )
+                library.refresh()
+                guard deployed.result.isSuccess else {
+                    throw StarcatPublicCapabilityError(code: "SKILL_OPERATION_FAILED",
+                        message: deployed.result.message ?? deployed.result.status.rawValue)
+                }
+                let existing = try await deployment.check(skill, destination: destination, installer: installer).state
+                var payload = try StarcatMCPJSON.value(deployed.result).objectValue ?? [:]
+                payload["covered"] = .bool(existing == .matched || existing == .installed)
+                payload["target"] = try StarcatMCPJSON.value(target)
+                return .object(payload)
+            }
         case "export_repo_skill_file", "export_repo_skill":
             let repo = try await resolve(arguments, app: app)
             guard let skill = try await app.repoSkillStore.cachedScan(for: repo)?.skills.first(where: {
@@ -615,7 +712,13 @@ final class StarcatMCPPublicFacade {
     }
 
     private func page<T: Encodable>(_ rows: [T], limit: Int, offset: Int, cacheHit: Bool = true) throws -> Value {
-        var output = pageValues(try rows.map(StarcatMCPJSON.value), limit: limit, offset: offset).objectValue ?? [:]
+        // 逐行调用泛型编码器，避免把 T 的类型元数据捕获为隔离闭包。
+        var values: [Value] = []
+        values.reserveCapacity(rows.count)
+        for row in rows {
+            values.append(try StarcatMCPJSON.value(row))
+        }
+        var output = pageValues(values, limit: limit, offset: offset).objectValue ?? [:]
         output["cache_hit"] = .bool(cacheHit)
         return .object(output)
     }
@@ -628,6 +731,180 @@ final class StarcatMCPPublicFacade {
             "has_more": .bool(hasMore), "next_offset": hasMore ? .int(offset + limit) : .null,
             "network_used": .bool(false)
         ])
+    }
+
+    /// 三个入口共用正式报告文件。写权限由 `call` 检查，任务结果只返回状态，仓库和日格按页读。
+    func annualReportOperation(_ name: String, arguments: [String: Value], service: AnnualReportService) async throws -> Value {
+        guard let userID = signedInUserID() else {
+            throw StarcatPublicCapabilityError(code: "AUTH_REQUIRED", message: "Sign in to Starcat first.")
+        }
+        func checkSession() throws {
+            try requireReadySession()
+            guard database.currentUserId == userID, signedInUserID() == userID else {
+                throw StarcatPublicCapabilityError(code: "SESSION_CHANGING", message: "The account database changed.")
+            }
+        }
+        try checkSession()
+        let limit = arguments["limit"]?.intValue ?? 20
+        let offset = arguments["offset"]?.intValue ?? 0
+        if name == "list_annual_reports" {
+            let keys = try await service.savedKeys(accountID: userID)
+            try checkSession()
+            return pageValues(keys.map { .object(["year": .int($0.year), "time_zone": .string($0.timeZone.identifier)]) },
+                              limit: limit, offset: offset)
+        }
+        guard let year = arguments["year"]?.intValue, (1...9999).contains(year),
+              let zone = arguments["time_zone"]?.stringValue.flatMap(TimeZone.init(identifier:)) else {
+            throw StarcatMCPError.invalidArguments("Specify a valid calendar year and time_zone.")
+        }
+        let key = AnnualReportSnapshot.Key(accountID: userID, year: year, timeZone: zone)
+        if name == "generate_annual_report" {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            guard year <= calendar.component(.year, from: Date()) else {
+                throw StarcatMCPError.invalidArguments("The report year has not started in this time zone.")
+            }
+            let target: Value = .object(["year": .int(year), "time_zone": .string(zone.identifier)])
+            if arguments["dry_run"]?.boolValue != false { return preview(name, target: target) }
+            return try tasks.start(kind: name) {
+                let result = try await service.generate(key)
+                return .object(["target": target, "generated_at": .string(result.report.generatedAt.ISO8601Format()),
+                                "classified_at": .string(result.report.knowledge.classifiedAt.ISO8601Format()),
+                                "retained_because": result.retainedBecause.map { .string($0.rawValue) } ?? .null])
+            }
+        }
+        let saved = try await service.saved(key)
+        try checkSession()
+        guard let saved else { return cached(nil) }
+        if name == "get_public_annual_report" || name == "export_public_annual_report" {
+            let metrics = Set(arguments["metrics"]?.arrayValue?.compactMap {
+                $0.stringValue.flatMap(AnnualReportPublicSummary.Metric.init(rawValue:))
+            } ?? AnnualReportPublicSummary.Metric.allCases)
+            let summary = AnnualReportPublicSummary(report: saved, metrics: metrics)
+            let publicValue = try StarcatMCPJSON.value(summary)
+            if name == "get_public_annual_report" { return cached(publicValue) }
+            if arguments["dry_run"]?.boolValue != false { return preview(name, target: publicValue) }
+            guard let format = arguments["format"]?.stringValue, ["png", "json"].contains(format) else {
+                throw StarcatMCPError.invalidArguments("Choose png or json.")
+            }
+            pruneDiagnosticExports()
+            let locale = LocaleStore.shared.selection.effectiveLocale
+            return try tasks.start(kind: name) {
+                try checkSession()
+                let bytes = try format == "png" ? AnnualReportCover.png(summary, locale: locale) : JSONEncoder().encode(summary)
+                try Task.checkCancellation()
+                let id = UUID().uuidString.lowercased()
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("starcat-annual-\(id).\(format)")
+                try bytes.write(to: url, options: .atomic)
+                self.diagnosticExports[id] = (url, Date())
+                return .object(["artifact_id": .string(id), "filename": .string("Starcat-\(year).\(format)"),
+                                "bytes": .int(bytes.count), "retention_seconds": .int(3600)])
+            }
+        }
+        if name == "interpret_annual_report" {
+            let input = AnnualReportInterpretation.Input(saved)
+            if arguments["dry_run"]?.boolValue != false { return preview(name, target: try StarcatMCPJSON.value(input)) }
+            guard arguments["consent"]?.boolValue == true else {
+                throw StarcatMCPError.invalidArguments("Explicit consent is required to send aggregate facts to the configured model.")
+            }
+            guard let client = dependencies?.repoAIInsightService else { throw StarcatMCPError.unsupported("AI service unavailable.") }
+            let language = LocaleStore.shared.selection.effectiveLocale.identifier(.bcp47)
+            return try tasks.start(kind: name) {
+                _ = try await service.interpret(key, generatedAt: saved.generatedAt, locale: language) {
+                    try await client.generateAnnualReportInterpretation($0, locale: language)
+                }
+                return .object(["year": .int(year), "time_zone": .string(zone.identifier)])
+            }
+        }
+        let facts = saved.knowledge
+        func evidencePage<Item>(_ rows: [Item], transform: (Item) throws -> Value) rethrows -> Value {
+            let slice = try rows.dropFirst(offset).prefix(limit + 1).map(transform)
+            var page = pageValues(slice, limit: limit, offset: offset, alreadyOffset: true).objectValue ?? [:]
+            page["cache_hit"] = .bool(true)
+            return .object(page)
+        }
+        switch arguments["section"]?.stringValue ?? "summary" {
+        case "interpretation":
+            return cached(.object(["facts": try StarcatMCPJSON.value(AnnualReportInterpretation.Input(saved)),
+                                   "interpretation": try saved.interpretation.map(StarcatMCPJSON.value) ?? .null]))
+        case "repositories": return try evidencePage(facts.repositories, transform: StarcatMCPJSON.value)
+        case "events": return try evidencePage(facts.events, transform: StarcatMCPJSON.value)
+        case "days":
+            switch saved.github {
+            case let .available(source):
+                return evidencePage(source.calendar.days) { .object(["date": .string($0.date), "count": .int($0.contributionCount),
+                                                                      "level": .string($0.contributionLevel.rawValue)]) }
+            case let .unavailable(reason):
+                var page = pageValues([], limit: limit, offset: offset).objectValue ?? [:]
+                page["cache_hit"] = .bool(true)
+                page["unavailable_reason"] = .string(reason.rawValue)
+                return .object(page)
+            }
+        case "months", "quarters":
+            let periods = saved.periods(arguments["section"]?.stringValue == "months" ? .month : .quarter)
+            return try evidencePage(periods) { period in
+                .object(["start": .string(period.window.start.ISO8601Format()), "end_exclusive": .string(period.window.end.ISO8601Format()),
+                         "counts": try StarcatMCPJSON.value(period.shareCounts)])
+            }
+        case "summary":
+            let github: Value
+            switch saved.github {
+            case let .available(source):
+                github = .object(["state": .string("available"), "total": .int(source.calendar.totalContributions),
+                                  "activity": try StarcatMCPJSON.value(source.calendar.activityStats), "restricted": .int(source.restrictedCount),
+                                  "window_coverage": .string(source.requested == source.returned ? "complete" : "partial"),
+                                  "requested_from": .string(source.requested.lowerBound.ISO8601Format()), "requested_to": .string(source.requested.upperBound.ISO8601Format()),
+                                  "returned_from": .string(source.returned.lowerBound.ISO8601Format()), "returned_to": .string(source.returned.upperBound.ISO8601Format())])
+            case let .unavailable(reason):
+                github = .object(["state": .string("unavailable"), "reason": .string(reason.rawValue)])
+            }
+            return cached(.object(["year": .int(year), "time_zone": .string(zone.identifier), "rules_version": .int(facts.rulesVersion),
+                                   "generated_at": .string(saved.generatedAt.ISO8601Format()),
+                                   "format_version": .int(saved.formatVersion), "start": .string(facts.window.start.ISO8601Format()),
+                                   "end_exclusive": .string(facts.window.end.ISO8601Format()),
+                                   "cutoff": .string(facts.cutoff.ISO8601Format()), "classified_at": .string(facts.classifiedAt.ISO8601Format()),
+                                   "local_collection_started_at": .string(facts.localCollectionStartedAt.ISO8601Format()),
+                                   "counts": try StarcatMCPJSON.value(facts.shareCounts), "github": github]))
+        default: throw StarcatMCPError.invalidArguments("Unknown annual report section.")
+        }
+    }
+
+    /// 一次调用固定读取一个账户的数据库。分页边界以全量计数为准，最后一页没有游标。
+    private func tagGraphRead(_ name: String, arguments: [String: Value]) async throws -> Value {
+        guard let userID = signedInUserID() else {
+            throw StarcatPublicCapabilityError(code: "AUTH_REQUIRED", message: "Sign in to Starcat first.")
+        }
+        let changing = StarcatPublicCapabilityError(code: "SESSION_CHANGING", message: "The account database is changing.")
+        guard database.currentUserId == userID else { throw changing }
+        let reader = database.writer
+        let limit = arguments["limit"]?.intValue ?? 20
+        let offset = arguments["offset"]?.intValue ?? 0
+        var result: [String: Value]
+        let matching: Int
+        if name == "get_tag_graph" {
+            let graph = try await reader.read { try TagGraphQuery.snapshot(in: $0) }
+            let edges = Array(graph.edges.dropFirst(offset).prefix(limit))
+            let repoIDs = Set(edges.map(\.target))
+            // Retain all tags, including isolated ones. Only send repos referenced on this page.
+            let nodes = graph.nodes.filter { $0.kind == .tag || repoIDs.contains($0.id) }
+            matching = graph.edges.count
+            result = ["nodes": try StarcatMCPJSON.value(nodes), "edges": try StarcatMCPJSON.value(edges),
+                      "total_edges": .int(matching), "total_nodes": .int(graph.nodes.count)]
+        } else {
+            let ids = Set(arguments["tag_ids"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+            let page = try await reader.read { try RepoTagIntersection.page(in: $0, tagIDs: ids, limit: limit, offset: offset) }
+            matching = page.total
+            result = ["items": try StarcatMCPJSON.value(page.items.map(MCPRepoDTO.init(repo:))), "total": .int(matching)]
+        }
+        try requireReadySession()
+        guard signedInUserID() == userID, database.currentUserId == userID else { throw changing }
+        let hasMore = offset < matching && matching - offset > limit
+        result["limit"] = .int(limit)
+        result["offset"] = .int(offset)
+        result["has_more"] = .bool(hasMore)
+        result["next_offset"] = hasMore ? .int(offset + limit) : .null
+        result["network_used"] = .bool(false)
+        return .object(result)
     }
 
     /// 公共查询只读取本地缓存，不改变 GUI 筛选，也不启动远端状态补全。

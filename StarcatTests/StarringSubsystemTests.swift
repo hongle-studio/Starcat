@@ -169,10 +169,12 @@ struct StarringSubsystemTests {
             try db.execute(
                 sql: """
                 INSERT INTO repo_embeddings
-                    (repo_id, model, dimensions, embedding, snapshot_json, updated_at)
-                VALUES (?, 'test-model', 1, ?, '{}', '2026-10-15T00:00:00Z')
+                    (repo_id, model, dimensions, embedding, snapshot_payload, updated_at)
+                VALUES (?, 'test-model', 1, ?, ?, '2026-10-15T00:00:00Z')
                 """,
-                arguments: [saved.id, Data([0, 0, 0, 0])]
+                // snapshot_payload 在 dev 侧已是压缩 BLOB；未压缩 JSON bytes 经 unpack 原样透传，
+                // 本 fixture 只验证 unstar 时该行被删除，内容无语义要求
+                arguments: [saved.id, Data([0, 0, 0, 0]), Data("{}".utf8)]
             )
             try db.execute(
                 sql: """
@@ -253,6 +255,24 @@ struct StarringSubsystemTests {
         #expect(deps.registry.contains(ghRepoId: saved.id))
         #expect(try await deps.repo.starredCount() == 1)
         #expect(try await deps.note.find(repoId: saved.id)?.content == "must survive")
+    }
+
+    @Test("取消 Star 收到 404 时保留知识库、笔记和本地 Star")
+    func unstarMissingDoesNotCleanUp() async throws {
+        let deps = try makeDeps()
+        deps.api.starHandler = { _, _ in }
+        deps.api.repoHandler = { owner, name in self.makeRepoDTO(id: 5580, owner: owner, name: name) }
+        let saved = try await deps.service.star(owner: "alice", repo: "disappeared")
+        try await deps.note.updateContent(repoId: saved.id, content: "last local copy", isAIGenerated: false)
+        try await deps.note.updateLibraryState(repoId: saved.id, state: .inLibrary)
+        deps.api.unstarHandler = { _, _ in throw NetworkError.notFound }
+
+        await #expect(throws: NetworkError.self) {
+            try await deps.service.unstar(repo: saved, cleanupScope: .removeFromKnowledgeLibrary)
+        }
+        #expect(deps.registry.contains(ghRepoId: saved.id))
+        #expect(try await deps.note.fetchLibraryState(repoId: saved.id) == .inLibrary)
+        #expect(try await deps.note.find(repoId: saved.id)?.content == "last local copy")
     }
 
     @Test("unstar + 移出知识库: 删除索引墓碑，重新 Star 与重新入库可成功")

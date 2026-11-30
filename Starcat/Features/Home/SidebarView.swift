@@ -42,6 +42,8 @@ private enum ExploreSidebarSelection: Hashable {
     case trendingLanguage(TrendingLanguage)
     case weeklyLanguage(String?)
     case awesomeSource(String?)
+    /// nil 表示全部关注账号，字符串是用户添加的 handle。
+    case xProjectsAccount(String?)
     case linuxDo
     case linuxDoLanguage(String?)
     case dailyRadarCategory(String?)
@@ -56,7 +58,7 @@ private enum ExploreSidebarContext: Equatable {
     case dailyRadar
 }
 
-/// 探索侧栏图标色：未选中用语义色；明亮主题选中时跟系统蓝底反成白色。
+/// 探索侧栏图标色：未选中用语义色；选中蓝底时明暗主题都反成白色。
 ///
 /// 实现已收口到共享 `SidebarSemanticIconStyle`（星标 / 活动等 SF Symbol 行共用）。
 /// 语言 Devicon 不走反白，见 `LanguageIconView` 选中白底托盘。
@@ -83,25 +85,25 @@ struct SidebarView: View {
     @Environment(\.locale) private var locale
 
     /// 当前打开/收起 Languages 组的状态。
-    @State private var languagesExpanded: Bool = true
+    @State private var languagesExpanded = true
     /// W4 A6：Tags 组展开/收起状态，由主窗口持有以支持跨窗口导航后展开。
     /// 默认 **折叠**（2026-06-11 dong4j 体验优化）：tag 数量多时全展开会挤掉
     /// Languages / Activity / Trending 等同级 section 的视觉权重，初始折叠让用户
     /// 一眼看到全局结构，需要时再展开。会话内不持久化，重启 App 后仍回到折叠默认值。
     @Binding var tagsExpanded: Bool
     /// GitHub Stars List（Repository groups）展开/收起状态。默认折叠，与 Tags 一致。
-    @State private var githubStarListsExpanded: Bool = false
+    @State private var githubStarListsExpanded = false
     /// Trending 语言列表展开/收起状态。和 Manage 的 Languages 分开，避免互相影响。
-    @State private var trendingLanguagesExpanded: Bool = true
+    @State private var trendingLanguagesExpanded = true
     /// Explore 发现模块主题分类展开/收起状态。
-    @State private var exploreTopicsExpanded: Bool = true
+    @State private var exploreTopicsExpanded = true
     /// Explore 发现模块平台分类展开/收起状态。
-    @State private var explorePlatformsExpanded: Bool = true
+    @State private var explorePlatformsExpanded = true
     /// 每日热点子分类展开/收起状态；「全部主题」行常驻，仅子分类折叠（2026-11-04 对齐其他分组）。
-    @State private var dailyRadarCategoriesExpanded: Bool = true
+    @State private var dailyRadarCategoriesExpanded = true
     @State private var recommendationOlderDatesExpanded = false
     /// Activity 分类列表展开/收起状态。Activity 是独立 root，不能复用 Trending 的展开态。
-    @State private var activityCategoriesExpanded: Bool = true
+    @State private var activityCategoriesExpanded = true
     @Binding var selectedPage: SidebarRootPage
     @Binding var selectedExploreMode: ExploreMode
     @Binding var selectedTrendingLanguage: TrendingLanguage
@@ -142,9 +144,13 @@ struct SidebarView: View {
     /// 与右侧覆盖层共享的每日热点目录/分类状态；左栏不创建第二套请求。
     @Bindable var dailyRadarModel: DailyRadarWorkspaceViewModel
     let recommendationHistoryModel: RecommendationHistoryListModel
+    /// 本窗口的 X 项目列表。子分类直接改它的查询，不另建一套筛选状态。
+    let xProjectsListModel: XProjectsListModel
     /// 新功能标识状态由主窗口持有；侧栏只读展示，并在系统 List 选中时写入首次点击记录。
     var newFeatureBadgeStore: NewFeatureBadgeStore
+    var onOpenTagGraph: () -> Void = {}
     var onOpenFollowGraph: (FollowGraphRelation) -> Void = { _ in }
+    var onOpenStarHistory: () -> Void = {}
 
     /// HOM-73：控制登录 sheet 的显示。
     @State private var showLoginSheet: Bool = false
@@ -263,14 +269,20 @@ struct SidebarView: View {
         .background(.bar)
         .task {
             await dependencies.linuxDoStore.restoreCatalog()
-            // 公共来源索引不依赖进入发现页；长期前台使用也按 TTL 低频更新。
+        }
+        .task {
+            await dependencies.xProjectsStore.restore()
+        }
+        .task(id: "\(isShowingLinuxDoCatalog):\(dependencies.linuxDoStore.providerID)") {
+            guard !isShowingLinuxDoCatalog else { return }
+            // 跨分类来源标识需要低频校验。进入 Linux.do 时，中栏和侧栏只依赖目录。
             while !Task.isCancelled {
                 await dependencies.linuxDoStore.refreshProvenance()
                 do { try await Task.sleep(for: .seconds(30 * 60)) } catch { return }
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await dependencies.linuxDoStore.refreshProvenance() } }
+            if phase == .active, !isShowingLinuxDoCatalog { Task { await dependencies.linuxDoStore.refreshProvenance() } }
         }
         .task(id: "\(dependencies.databaseScopeRevision):\(settings.exploreCatalogPreferences.hiddenWeeklySources.sorted())") {
             // 首帧 bulk meta 可能尚未落盘；nil 时保留旧值，等 Weekly 列表加载后由
@@ -374,7 +386,7 @@ struct SidebarView: View {
                 ungroupedRepositoryCount: viewModel.githubStarListUngroupedCount,
                 analysisRepositoryCount: max(
                     0,
-                    viewModel.githubStarListUngroupedCount - automaticallyIgnoredRepoIDs.count
+                    viewModel.githubStarListAccessibleUngroupedCount - automaticallyIgnoredRepoIDs.count
                 ),
                 automaticallyIgnoredRepoIDs: automaticallyIgnoredRepoIDs,
                 availableLists: viewModel.githubStarLists,
@@ -888,6 +900,7 @@ struct SidebarView: View {
         VStack(spacing: 0) {
             SidebarHeaderView(
                 onOpenFollowGraph: onOpenFollowGraph,
+                onOpenStarHistory: onOpenStarHistory,
                 newFeatureBadgeStore: newFeatureBadgeStore,
                 trendingRepo: currentTrendingRepo,
                 activityTintColor: currentActivityTintColor
@@ -950,6 +963,16 @@ struct SidebarView: View {
             return .mode(selectedExploreMode)
         case .trending:
             return .trendingLanguage(selectedTrendingLanguage)
+        case .xProjects:
+            guard !dependencies.xProjectsStore.followingHandles.isEmpty else { return .mode(.xProjects) }
+            switch xProjectsListModel.sidebarScope(
+                accounts: dependencies.xProjectsStore.summary?.accounts ?? [],
+                following: dependencies.xProjectsStore.followingHandles
+            ) {
+            case .all: return .xProjectsAccount(nil)
+            case .handle(let handle): return .xProjectsAccount(handle)
+            case .multiple: return .mode(.xProjects)
+            }
         case .weekly:
             return .weeklyLanguage(selectedWeeklyLanguage)
         case .awesome:
@@ -985,6 +1008,16 @@ struct SidebarView: View {
         case .awesomeSource(let sourceID):
             return selectedExploreMode == .awesome
                 && dependencies.awesomeStore.selectedSourceID == sourceID
+        case .xProjectsAccount(let handle):
+            guard selectedExploreMode == .xProjects else { return false }
+            switch xProjectsListModel.sidebarScope(
+                accounts: dependencies.xProjectsStore.summary?.accounts ?? [],
+                following: dependencies.xProjectsStore.followingHandles
+            ) {
+            case .all: return handle == nil
+            case .handle(let current): return handle?.caseInsensitiveCompare(current) == .orderedSame
+            case .multiple: return false
+            }
         case .linuxDo:
             return selectedExploreMode == .discover && dependencies.linuxDoStore.selectedSource == .linuxDo
         case .linuxDoLanguage(let key):
@@ -1026,6 +1059,10 @@ struct SidebarView: View {
                 }
                 Task { await dependencies.awesomeStore.enterAwesomeFromUserSelection() }
             }
+            // 点「X 项目」本身回到全部账号。语言和搜索留在中栏筛选里。
+            if mode == .xProjects {
+                xProjectsListModel.selectSidebarAccount(nil, accounts: dependencies.xProjectsStore.summary?.accounts ?? [])
+            }
         case .topic(let code):
             selectedExploreMode = .discover
             selectedDiscoveryTopic = code
@@ -1046,6 +1083,9 @@ struct SidebarView: View {
         case .awesomeSource(let sourceID):
             selectedExploreMode = .awesome
             dependencies.awesomeStore.selectSource(sourceID)
+        case .xProjectsAccount(let handle):
+            selectedExploreMode = .xProjects
+            xProjectsListModel.selectSidebarAccount(handle, accounts: dependencies.xProjectsStore.summary?.accounts ?? [])
         case .linuxDo:
             newFeatureBadgeStore.markVisited(.linuxDo)
             // Linux.do 是 Discover 下的独立来源；先切来源再切模式，保证 Sidebar、
@@ -1095,6 +1135,10 @@ struct SidebarView: View {
                 activitySidebarContent
             }
             .listStyle(.sidebar)
+            // 切入活动时读本地 Gist 成员数。缓存代次变化后重读，避免只在打开 Gist 页时才出现数字。
+            .task(id: "\(dependencies.gistService.scopeRevision):\(dependencies.gistService.cacheRevision)") {
+                await dependencies.activityCategoryCountService.refreshGistCount()
+            }
         case .insights:
             List(selection: $selectedInsightsTopic) {
                 insightsSidebarContent
@@ -1201,7 +1245,7 @@ struct SidebarView: View {
         }
     }
 
-    /// 洞察主题继续使用系统 Sidebar selection，不手绘选中背景。
+    /// 与其他侧栏菜单共用系统选中反馈和键盘导航。
     @ViewBuilder
     private var insightsSidebarContent: some View {
         Section("insights.sidebar.section") {
@@ -1219,7 +1263,7 @@ struct SidebarView: View {
                     .foregroundStyle(
                         SidebarSemanticIconStyle(semanticColor: topic.semanticIconColor)
                     )
-                        .frame(width: 16, height: 16)
+                    .frame(width: 16, height: 16)
                 }
                 .tag(topic)
             }
@@ -1332,7 +1376,7 @@ struct SidebarView: View {
                 if id == "linuxDo" {
                     exploreSelectableRow(
                         selection: .linuxDo,
-                        count: dependencies.linuxDoStore.provenance?.payload.origins?.count ?? 0
+                        count: dependencies.linuxDoStore.total
                     ) {
                         // 官方圆形占画布的 5/6；17.6pt 画布使可见直径与相邻 16pt 业务图标一致。
                         // 外层仍用原来的 16pt 图标槽，品牌原色不参与选中态染色。
@@ -1361,7 +1405,13 @@ struct SidebarView: View {
             selection: .mode(mode),
             count: exploreModeCount(mode)
         ) {
-            exploreSidebarBusinessIcon(mode.businessIcon, color: mode.sidebarIconColor)
+            if mode == .xProjects {
+                XProjectsMark(pointSize: 16 * interfaceScale.multiplier)
+                    .foregroundStyle(.primary)
+                    .frame(width: 16, height: 16)
+            } else {
+                exploreSidebarBusinessIcon(mode.businessIcon, color: mode.sidebarIconColor)
+            }
         } title: {
             Text(mode.titleKey)
                 .lineLimit(1)
@@ -1376,6 +1426,8 @@ struct SidebarView: View {
             return dependencies.trendingLanguageStore.sidebarTotalCount
         case .discover, .popular, .newReleases:
             return dependencies.exploreCatalogStore.total(for: mode)
+        case .xProjects:
+            return dependencies.xProjectsStore.summary?.metadata.total
         case .weekly:
             return dependencies.weeklySelectionService.total
         case .awesome:
@@ -1400,6 +1452,8 @@ struct SidebarView: View {
                 exploreLanguageSidebarContent
             case .trending:
                 trendingSidebarContent
+            case .xProjects:
+                xProjectsAccountSidebarContent
             case .weekly:
                 weeklyLanguageSidebarContent
             case .awesome:
@@ -1450,6 +1504,81 @@ struct SidebarView: View {
         } title: {
             Text(verbatim: scope.title(locale: locale))
         }
+    }
+
+    /// 与 Awesome 来源相同：全部常驻，下面是用户自己添加的关注账号。没有添加时不占一段空分组。
+    @ViewBuilder
+    private var xProjectsAccountSidebarContent: some View {
+        if !dependencies.xProjectsStore.followingHandles.isEmpty {
+            Section("xProjects.following.title") {
+                xProjectsAccountRow(nil)
+                ForEach(dependencies.xProjectsStore.followingHandles, id: \.self) { handle in
+                    xProjectsAccountRow(handle)
+                }
+            }
+            .task(id: dependencies.xProjectsStore.followingHandles) {
+                await dependencies.xProjectsStore.loadMissingProfileImages()
+            }
+        }
+    }
+
+    private func xProjectsAccountRow(_ handle: String?) -> some View {
+        let store = dependencies.xProjectsStore
+        let account = handle.flatMap { handle in
+            store.summary?.accounts.first { $0.handle.caseInsensitiveCompare(handle) == .orderedSame }
+        }
+        return exploreSelectableRow(selection: .xProjectsAccount(handle), count: xProjectsAccountCount(handle, account: account)) {
+            xProjectsAccountIcon(handle: handle, account: account)
+        } title: {
+            HStack(spacing: 5) {
+                if let handle {
+                    Text(verbatim: "@\(account?.handle ?? handle)")
+                        .lineLimit(1)
+                } else {
+                    Text("general.all")
+                        .lineLimit(1)
+                }
+                if let handle, store.followingFailures[handle] != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(interfaceScale.font(.captionSmall))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(Text("xProjects.following.unavailable"))
+                }
+            }
+        }
+    }
+
+    /// 「全部」与语言子分类同一 14pt 槽位。`person.2` 的字形比旁边的图标大一圈，所以改用分类自己的 X 标记。
+    /// 头像可以来自还没有 GitHub 项目的资料查询，不要求目录里已经有这个账号。
+    @ViewBuilder
+    private func xProjectsAccountIcon(handle: String?, account: XProjectsAccount?) -> some View {
+        let side: CGFloat = 14
+        let imageURL = account?.profileImageURL ?? handle.flatMap { dependencies.xProjectsStore.profileImageURL(for: $0) }
+        if handle == nil {
+            XProjectsMark(pointSize: side)
+                .foregroundStyle(ExploreSidebarIconStyle(semanticColor: .primary))
+                .frame(width: side, height: side)
+                .accessibilityHidden(true)
+        } else if imageURL != nil {
+            RemoteAvatar(urlString: imageURL, size: side, fallbackSymbol: "person", showBorder: false)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "person")
+                .resizable()
+                .scaledToFit()
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ExploreSidebarIconStyle(semanticColor: .secondary))
+                .frame(width: side, height: side)
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// 目录还没读到时不显示 0。读到之后，尚未收录的账号就是 0，全部用目录总数而不是各账号相加。
+    private func xProjectsAccountCount(_ handle: String?, account: XProjectsAccount?) -> Int? {
+        guard let summary = dependencies.xProjectsStore.summary else { return nil }
+        guard handle != nil else { return summary.metadata.total }
+        guard let account else { return 0 }
+        return summary.repoCountByAuthorID[account.id] ?? 0
     }
 
     @ViewBuilder
@@ -1695,6 +1824,7 @@ struct SidebarView: View {
         Section {
             activityCategoryRow(.notification)
             activityCategoryRow(.undoStar)
+            activityCategoryRow(.gist)
 
             if activityCategoriesExpanded {
                 ForEach(activityLeafCategories) { category in
@@ -1740,7 +1870,7 @@ struct SidebarView: View {
     /// `.all` 只隐藏入口，不删除聚合逻辑；时间线作为 Activity 的默认常驻入口。
     private var activityLeafCategories: [ActivityCategory] {
         ActivityCategory.allCases.filter {
-            $0 != .all && $0 != .notification && $0 != .undoStar
+            $0 != .all && $0 != .notification && $0 != .undoStar && $0 != .gist
         }
     }
 
@@ -1750,7 +1880,7 @@ struct SidebarView: View {
             activityCategoryLabel(category)
         } icon: {
             // Activity 分类统一走 Lucide 业务资产，不复用 LanguageIconView，避免渲染出语言 logo。
-            // 明亮选中态反白：与探索「发现 / 趋势 / …」同一套 SidebarSemanticIconStyle。
+            // 选中蓝底反白：明暗主题都走 SidebarSemanticIconStyle，和探索分类同一套。
             BusinessIcon(
                 source: category.iconSource,
                 pointSize: 16 * interfaceScale.multiplier,
@@ -1786,7 +1916,11 @@ struct SidebarView: View {
     }
 
     /// Activity 行右侧数量。nil 表示对应数据源尚未加载，sidebar 保持空白。
+    /// Gist 没有授权、库里没有成员或还没读到缓存时显示 0；已有数据则用账号库里的数量。
     private func activityCategoryCount(for category: ActivityCategory) -> Int? {
+        if category == .gist {
+            return dependencies.activityCategoryCountService.count(for: .gist) ?? 0
+        }
         return dependencies.activityCategoryCountService.count(for: category)
     }
 
@@ -1887,6 +2021,25 @@ struct SidebarView: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .help(Text("sidebar.tagManagement"))
+
+            Button(action: onOpenTagGraph) {
+                ZStack {
+                    // 外圈与加号用同一字号，单独缩小更宽的连线符号。
+                    Image(systemName: "circle.fill")
+                        .font(interfaceScale.font(.iconMedium, weight: .medium))
+                        .foregroundStyle(.secondary.opacity(0.2))
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(interfaceScale.font(.iconSmall, weight: .medium))
+                        .scaleEffect(0.68)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .accessibilityLabel(Text("tagGraph.window.title"))
+            .help(Text("tagGraph.window.title"))
 
             // HOM-179：仅当有 tag 被选中时显示"清除"按钮，避免空状态下噪声。
             // 与 `+` / chevron 同款 14pt hierarchical 语言，hover 反馈复用 pressableHover。
@@ -2332,12 +2485,16 @@ struct SidebarView: View {
         }
     }
 
+    private var isShowingLinuxDoCatalog: Bool {
+        selectedPage == .trending && selectedExploreMode == .discover && dependencies.linuxDoStore.selectedSource == .linuxDo
+    }
+
     private func exploreLanguageRow(_ language: DiscoveryLanguageDTO?, isLinuxDo: Bool = false) -> some View {
         let key = language?.key
         // 「其他」/感兴趣语言由客户端聚合而来，count 优先用 DTO 自带值；
         // 「全部」回退到 catalog total。
         let count: Int? = language?.count ?? (isLinuxDo
-            ? dependencies.linuxDoStore.repositories.count
+            ? dependencies.linuxDoStore.total
             : dependencies.exploreCatalogStore.total(for: exploreLanguageMode))
         // 语言 logo 不是 SF Symbol，不能塞进 systemImage 字符串；仍走 Label icon 槽，
         // 与趋势/周刊语言行、星标主导航同一套 sidebar 图标列对齐。
@@ -2382,7 +2539,7 @@ struct SidebarView: View {
             .frame(width: 14, height: 14)
     }
 
-    /// 探索侧栏 SF Symbol：语义色 + 明亮主题选中反白（见 `ExploreSidebarIconStyle`）。
+    /// 探索侧栏 SF Symbol：语义色 + 选中蓝底反白（见 `ExploreSidebarIconStyle`）。
     @ViewBuilder
     private func exploreSidebarSystemIcon(_ name: String, color: Color) -> some View {
         Image(systemName: name)
@@ -2649,7 +2806,7 @@ struct SidebarView: View {
                     Image(systemName: projectAccessSystemImage)
                         .font(interfaceScale.font(.captionSmall))
                         // 授权成功用绿色勾表达「已可用」；其它状态沿用 statusTone（灰 / 橙 / 红）。
-                        // 必须走 SidebarSemanticIconStyle：明亮主题选中蓝底会把系统绿几乎吃掉，
+                        // 必须走 SidebarSemanticIconStyle：选中蓝底会把状态色吃掉，
                         // 不能手写 selection == .myProjects（按下高亮与 binding 不同步）。
                         .foregroundStyle(
                             SidebarSemanticIconStyle(semanticColor: projectAccessIconColor)
@@ -2824,10 +2981,11 @@ struct SidebarView: View {
                 .frame(width: Self.trailingFixedWidth, alignment: .trailing)
             }
         } icon: {
-            // 优先 user-defined SF Symbol；否则 fallback "tag.fill"。
-            // tags 注册条目转 Lucide 资产时（批量阶段），此处需一并改为 BusinessIcon 渲染。
-            Image(systemName: tag.icon ?? "tag.fill")
-                .font(interfaceScale.font(.iconSmall, weight: .semibold))
+            TagIconView(
+                identifier: tag.icon ?? "tag.fill",
+                size: interfaceScale.scaled(StarcatTypography.iconSmall.pointSize),
+                weight: .semibold
+            )
                 .foregroundStyle(
                     SidebarSemanticIconStyle(
                         semanticColor: Color(hex: tag.color ?? TagColorPalette.defaultHex) ?? .accentColor

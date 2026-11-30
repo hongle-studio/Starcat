@@ -263,7 +263,7 @@ actor AwesomeRepository: AwesomeRepositoryProtocol {
                 return AwesomeRepositoryPage(repositories: [], totalCount: 0, hasMore: false)
             }
             AppLog.database.warning("Awesome repository page read failed: \(error.localizedDescription, privacy: .public)")
-            return AwesomeRepositoryPage(repositories: [], totalCount: 0, hasMore: false)
+            return AwesomeRepositoryPage(repositories: [], totalCount: 0, hasMore: false, readFailed: true)
         }
     }
 
@@ -750,7 +750,7 @@ actor AwesomeRepository: AwesomeRepositoryProtocol {
                     stars: first.stars,
                     forks: first.forks,
                     watchers: first.watchers,
-                    subscribers: first.subscribers,
+                    subscribers: grouped.first(where: { $0.subscribers > 0 })?.subscribers ?? 0,
                     openIssues: first.openIssues,
                     defaultBranch: first.defaultBranch,
                     licenseSpdx: first.licenseSpdx,
@@ -918,7 +918,7 @@ private extension AwesomeEntryRecord {
             stars: dto.stars,
             forks: dto.forks,
             watchers: dto.watchers,
-            subscribers: dto.subscribers,
+            subscribers: dto.subscribers ?? 0,
             openIssues: dto.openIssues,
             defaultBranch: dto.defaultBranch,
             licenseSpdx: dto.licenseSpdx,

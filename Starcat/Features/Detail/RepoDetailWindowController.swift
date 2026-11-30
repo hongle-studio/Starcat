@@ -48,10 +48,16 @@
 import AppKit
 import SwiftUI
 
-/// 默认窗口尺寸 800×700：主窗减 sidebar 后的 detail 区域比例。
-/// 最小尺寸 600×500：低于此值 hero 头像 + fullName + badge row 会拥挤。
+/// 知识画像等入口打开的详情窗尺寸。
+///
+/// 只写在 `NSWindow(contentRect:)` 里不够：挂上 `NSHostingController` 后 AppKit
+/// 会按内容视图的拟合尺寸重排，窗口实际落在 `contentMinSize`（600×500）。
+/// 500 高时 README 首屏 hero（logo、副标题、标语、badges）被裁出视口；
+/// 600 宽时 stats 行日期被 `lineLimit(1)` 截成省略号，贡献者 facepile 被 `.fixedSize()` 顶出窗口。
+/// 720 接近「首屏看完典型 README hero」；880 让 Stars…贡献者一整行在默认字号下落下。
+/// 下限仍是 600×500，小屏还能把窗口拖回去。
 private enum RepoDetailWindowMetrics {
-    static let defaultContentSize = NSSize(width: 800, height: 700)
+    static let defaultContentSize = NSSize(width: 880, height: 720)
     static let minContentSize = NSSize(width: 600, height: 500)
 }
 
@@ -97,15 +103,13 @@ final class RepoDetailWindowController: NSWindowController, NSWindowDelegate {
         )
         instances[repo.id] = controller
         controller.showWindow(nil)
-        cascadePosition(controller.window)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     /// 第一次开窗：居中。之后开不同 repo：从主窗右上角 cascade 偏移，
     /// 与 macOS 多文档 App（如 Pages / Numbers）开多窗行为对齐。
     @MainActor
-    private static func cascadePosition(_ window: NSWindow?) {
-        guard let window else { return }
+    private static func cascadePosition(_ window: NSWindow) {
         if let mainWindow = NSApp.windows.first(where: { windowCandidate in
             windowCandidate !== window
                 && windowCandidate.isVisible
@@ -130,45 +134,33 @@ final class RepoDetailWindowController: NSWindowController, NSWindowDelegate {
         self.repoId = repo.id
 
         // 标准有标题窗口：traffic light + close + miniaturize + resize。
-        // 不做 glass / borderless —— 这是 detail 内容窗，不是浮窗，需要全功能。
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: RepoDetailWindowMetrics.defaultContentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
+        window.title = repo.fullName
+        window.isReleasedWhenClosed = false
 
-        // viewData 复用 Manage 详情页同形态：已 star local repo 应展示 share + ai
-        // 两个 trailing actions、Pro Health 入口、starHelp = "repo.unstar"。
-        // translation context 透传 fullName（ReadmeStateView 用来拼接 cache key）。
-        let viewData = RepoDetailViewData(
-            hero: RepoDetailHero(repo: repo),
-            trailingActions: [.share, .ai],
-            translation: ReadmeTranslationContext(fullName: repo.fullName),
-            backendHint: nil
-        )
-
-        // 用 `RepoDetailWindowContent` 包装层持有 `ReadmeViewModel` / `ReadmeTranslationViewModel`：
-        // 这两个 VM 是**单 repo 状态机**（与 `HomeView` / `WeeklyDetailScaffoldShell` 同模式），
-        // 不在 `appHostEnvironment` 注入的标准 service 链里，必须在新窗自己 `@State` 创建
-        // 并 `.environment(_:)` 注入，否则 `ManageDetailContent` 里 `@Environment(ReadmeViewModel.self)`
-        // 读不到值会触发 SwiftUI 断言崩溃（首次实机崩溃即此原因）。
-        let content = RepoDetailWindowContent(
+        let content = RepoDetailHostedContent(
             repo: repo,
-            viewData: viewData,
             dependencies: dependencies,
             homeViewModel: homeViewModel
         )
 
         let hostingController = NSHostingController(rootView: content)
+        // 不要打开 `.preferredContentSize`：SwiftUI 理想尺寸会把窗口拉回很小，
+        // 再被 contentMinSize 夹成 600×500。这里自己钉住打开尺寸。
+        hostingController.sizingOptions = []
+        hostingController.preferredContentSize = RepoDetailWindowMetrics.defaultContentSize
         self.hostedContentController = hostingController
-
         window.contentViewController = hostingController
-        window.title = repo.fullName
+        // 必须在宿主挂上之后再写一次。contentRect 会被这次赋值冲掉。
         window.setContentSize(RepoDetailWindowMetrics.defaultContentSize)
         window.contentMinSize = RepoDetailWindowMetrics.minContentSize
         window.minSize = RepoDetailWindowMetrics.minContentSize
-        window.isReleasedWhenClosed = false
+        Self.cascadePosition(window)
 
         super.init(window: window)
         window.delegate = self
@@ -187,48 +179,24 @@ final class RepoDetailWindowController: NSWindowController, NSWindowDelegate {
     }
 }
 
-// MARK: - RepoDetailWindowContent
+// MARK: - RepoDetailHostedContent
 
-/// 推荐详情独立窗的 SwiftUI 根视图（hosting controller 用）。
-///
-/// 关键职责：在 `@State` 里持有**单 repo 状态机**（`ReadmeViewModel` +
-/// `ReadmeTranslationViewModel`），再注入到 environment 链。
-///
-/// 为什么需要这层包装：
-/// - `ReadmeViewModel` / `ReadmeTranslationViewModel` 是按 repo 绑定的状态机（一个
-///   详情窗一个实例，跨详情页不共享），不像 `AppDependencies` 里的全局 service 那样可以
-///   在 `appHostEnvironment` 静态注入。
-/// - `appHostEnvironment` 注入链只覆盖 10 个 service（authSession / settings / 等），
-///   不含 `ReadmeViewModel`。
-/// - `ManageDetailContent` 在 body 里用 `@Environment(ReadmeViewModel.self)` / `@Environment(ReadmeTranslationViewModel.self)`
-///   读这两个 VM。如果不在这层新建并注入，新窗的 manage body 第一次渲染就会触发
-///   `EnvironmentValues.subscript.getter` 的 `_assertionFailure` 崩溃
-///   （实机首次崩溃即此原因，crash log 0x1b89e4e70 → RepoDetailWindowController:154）。
-///
-/// 与 `HomeView`（全局 manage VM）和 `WeeklyDetailScaffoldShell`（每 shell 局部 VM）
-/// 的同款 pattern：每个详情展示位置自己持有 VM 自己注入。
-struct RepoDetailWindowContent: View {
+/// 详情独立窗和星标图谱抽屉共用正文。各宿主持有自己的 README 状态，与主详情隔离。
+struct RepoDetailHostedContent: View {
     let repo: Repo
-    let viewData: RepoDetailViewData
     let dependencies: AppDependencies
     let homeViewModel: HomeViewModel
 
-    /// 单 repo README 加载状态机（与 `HomeView._readmeVM` / `WeeklyDetailScaffoldShell.readmeVM` 同模式）。
-    ///
-    /// `api` / `availability` 走 `dependencies` 全局 service，`activeRepoId` 会在
-    /// `body` 里随 repo 变化（这里 repo 固定，所以一次 load 就够）。
+    /// 正文从 Environment 读取这两个模型，由每个详情宿主注入。
     @State private var readmeVM: ReadmeViewModel
-    /// 翻译浮动入口对应的 VM。
     @State private var translationVM: ReadmeTranslationViewModel
 
     init(
         repo: Repo,
-        viewData: RepoDetailViewData,
         dependencies: AppDependencies,
         homeViewModel: HomeViewModel
     ) {
         self.repo = repo
-        self.viewData = viewData
         self.dependencies = dependencies
         self.homeViewModel = homeViewModel
         _readmeVM = State(initialValue: ReadmeViewModel(
@@ -242,13 +210,13 @@ struct RepoDetailWindowContent: View {
     }
 
     var body: some View {
-        // 推荐来源可以尚未 Star；窗口保留自己的阅读状态，只共享 registry 的实时真值。
+        // 推荐来源可以尚未 Star。收藏状态由 registry 提供，阅读状态由宿主持有。
         let displayRepo = dependencies.starredRegistry.applyingDisplayState(to: repo)
         let displayData = RepoDetailViewData(
             hero: RepoDetailHero(repo: displayRepo),
-            trailingActions: displayRepo.isStarred ? viewData.trailingActions : [.share],
-            translation: viewData.translation,
-            backendHint: viewData.backendHint
+            trailingActions: displayRepo.isStarred ? [.share, .ai] : [.share],
+            translation: ReadmeTranslationContext(fullName: repo.fullName),
+            backendHint: nil
         )
         RepoDetailScaffold(
             repo: displayRepo,
@@ -283,25 +251,12 @@ struct RepoDetailWindowContent: View {
         .environment(translationVM)
         .modifier(RepoShareHost())
         .appHostEnvironment(dependencies, homeViewModel: homeViewModel)
-        // AppKit 自建窗口不在 StarcatApp 的主 SwiftUI 树内，因此保留一个备用宿主，
-        // 让主窗口关闭后仍能翻译。Broker 会在主窗口和详情窗口之间选出唯一 owner，
-        // 不会让多个 `.translationTask` 同时持有同一份 Translation Configuration。
+        // 独立的 hosting tree 也能翻译。Broker 为当前会话选择唯一宿主。
         .background {
             SystemTranslationSessionHost(broker: SystemTranslationSessionBroker.shared)
         }
-        // 触发首次 README 加载 + 翻译态准备。
-        //
-        // 为什么需要这个 task：主窗 (`HomeView`) 的初次 README 加载是在
-        // `.onChange(of: viewModel.selectedRepoID)` 里触发的（line 444-470），
-        // 依赖"selectedRepo 变化"作为触发信号。新窗的 `repo` 是固定值（推荐项），
-        // 没有"变化"可监 —— 必须显式 `.task` 在窗体首次出现时调一次
-        // `readmeVM.load(...)`，否则 ReadmeStateView 永远显示 loading 骨架屏
-        // （用户实机复现：hero 正常 + readme 一直在转圈）。
-        //
-        // 同步调 `translationVM.prepare(...)`：与 HomeView 同款（line 457-461），
-        // 让翻译浮动按钮在 README 还没加载时也有占位 UI 状态，避免首次点击
-        // 翻译浮层时拿到 nil 上下文。
-        .task {
+        // 切仓沿用同一个阅读器，README 的文档身份负责挡住迟到的正文和就绪信号。
+        .task(id: repo.id) {
             readmeVM.load(
                 repo: repo,
                 isLoggedIn: dependencies.authSession.state.isAuthenticated
@@ -314,5 +269,6 @@ struct RepoDetailWindowContent: View {
                 engine: dependencies.settings.readmeTranslationEngine
             )
         }
+        .onDisappear { readmeVM.reset() }
     }
 }

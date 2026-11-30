@@ -17,27 +17,32 @@ final class DiscoveryDetailPresentation {
     private(set) var metadataFailed = false
     private(set) var metadataRequestID: UUID?
 
-    /// 同步准备 Hero，宿主可立即启动 README，无须等待资料接口。
+    /// Hero 随选中行更新。正文退场期间仍持有原仓库，不能用它覆盖新选中的标题或计数。
+    func heroRepo(for item: DiscoveryRepoDTO, requiresCompleteMetadata: Bool, registry: StarredRegistry) -> Repo {
+        if let repo, repo.id == item.repoID { return repo }
+        return registry.applyingDisplayState(to: Self.listSnapshot(item, requiresCompleteMetadata: requiresCompleteMetadata))
+    }
+
+    /// 正文完成退场后提交快照，同仓推荐保留补齐的字段，普通探索接受列表刷新的字段。
     func present(
         item: DiscoveryRepoDTO,
         requiresCompleteMetadata: Bool,
         registry: StarredRegistry
     ) {
-        var snapshot = item.toEphemeralRepo(isStarred: false)
-        if requiresCompleteMetadata {
-            if let repo, repo.id == item.repoID {
-                // 同仓刷新或回切打断退场时，保留已经补齐的字段，不退回不完整的列表资料。
-                snapshot = repo
-            } else {
-                // 推荐列表没有这些计数；适配 DTO 的 0 不是接口真值。
-                // nil 复用 Hero 现有占位，不能把“未知”显示成“没有关注者 / Issue”。
-                snapshot.subscribersCount = nil
-                snapshot.openIssuesCount = nil
-            }
+        if requiresCompleteMetadata, let repo, repo.id == item.repoID {
+            self.repo = registry.applyingDisplayState(to: repo)
+        } else {
+            repo = registry.applyingDisplayState(to: Self.listSnapshot(item, requiresCompleteMetadata: requiresCompleteMetadata))
         }
-        repo = registry.applyingDisplayState(to: snapshot)
         metadataFailed = false
         metadataRequestID = requiresCompleteMetadata ? UUID() : nil
+    }
+
+    private static func listSnapshot(_ item: DiscoveryRepoDTO, requiresCompleteMetadata: Bool) -> Repo {
+        var snapshot = item.toEphemeralRepo(isStarred: false)
+        // 推荐列表缺少 Issue 计数，先让 Hero 显示未知占位。
+        if requiresCompleteMetadata { snapshot.openIssuesCount = nil }
+        return snapshot
     }
 
     /// 仅重试资料，不替换 Hero，也不重载 README 或重播详情切换。

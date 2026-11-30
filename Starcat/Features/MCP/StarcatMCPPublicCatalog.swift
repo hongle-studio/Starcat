@@ -53,7 +53,17 @@ enum StarcatMCPPublicCatalog {
         "repo_id": integer(1, Int.max), "owner": string(), "name": string()
     ]
     static let pagination: [String: Value] = ["limit": integer(), "offset": integer(0, 10_000)]
+    /// 边与仓库都按页返回。目录里的默认值与执行器保持一致，客户端可直接发现。
+    static let tagGraphPaging: [String: Value] = [
+        "limit": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(100), "default": .int(20)]),
+        "offset": .object(["type": .string("integer"), "minimum": .int(0), "default": .int(0)])
+    ]
     static let preview: [String: Value] = ["dry_run": .object(["type": .string("boolean"), "default": .bool(true)])]
+    private static let annualKey = ["year": integer(1, 9999), "time_zone": string()]
+    private static let annualSelection = annualKey.merging(["metrics": .object([
+        "type": .string("array"), "maxItems": .int(3),
+        "items": string(AnnualReportPublicSummary.Metric.allCases.map(\.rawValue))
+    ])]) { _, new in new }
     static let ids: Value = .object([
         "type": .string("array"), "items": integer(1, Int.max), "minItems": .int(1), "maxItems": .int(30)
     ])
@@ -84,7 +94,73 @@ enum StarcatMCPPublicCatalog {
         ])
     ]
 
-    static let specs: [StarcatMCPPublicSpec] = [
+    /// 目录、tools/list 和调用白名单共同使用渠道过滤后的同一份契约。
+    static let specs = specs(for: DistributionChannel.current)
+
+    static func specs(for channel: DistributionChannel) -> [StarcatMCPPublicSpec] {
+        commonSpecs + gistSpecs + (channel.isDirect ? skillEvaluationSpecs + skillDeploymentSpecs : [])
+    }
+
+    private static let skillEvaluationInput: [String: Value] = [
+        "mode": string(SkillEvaluationMode.allCases.map(\.rawValue)),
+        "targets": .object([
+            "type": .string("array"), "minItems": .int(1), "maxItems": .int(30),
+            "items": .object([
+                "type": .string("object"), "additionalProperties": .bool(false),
+                "properties": .object([
+                    "library_id": string(), "repo_id": integer(1, Int.max),
+                    "commit_sha": string(), "skill_id": string()
+                ])
+            ])
+        ])
+    ]
+    private static let skillEvaluationStartInput = skillEvaluationInput.merging(preview) { _, new in new }.merging([
+        "consent": boolean,
+        "model": .object([
+            "type": .string("object"), "additionalProperties": .bool(false),
+            "required": .array([.string("provider_id"), .string("endpoint")]),
+            "properties": .object([
+                "provider_id": string(), "endpoint": string(), "chat": string(), "embedding": string()
+            ])
+        ])
+    ]) { _, new in new }
+
+    private static let skillEvaluationSpecs: [StarcatMCPPublicSpec] = [
+        .init(name: "get_skill_evaluation", summary: "Read cached Skill evaluation reports for library UUIDs or account repositories at an explicit commit. No scan, refresh, or model call.", properties: skillEvaluationInput, required: ["mode", "targets"]),
+        .init(name: "export_skill_evaluation", summary: "Export matching cached Skill evaluation reports as JSON content; the caller owns output files.", properties: skillEvaluationInput, required: ["mode", "targets"]),
+        .init(name: "start_skill_evaluation", summary: "Preview or start a static Skill evaluation, for one Skill or a batch. AI modes require configured models and consent to send selected data. Query or cancel through the existing task tools.", properties: skillEvaluationStartInput, required: ["mode", "targets"], permission: "write", network: "conditional_github_scanner_and_configured_ai", task: true)
+    ]
+
+    private static let skillDeploymentSpecs: [StarcatMCPPublicSpec] = [
+        .init(name: "rollback_skill", summary: "Preview or restore the previous saved version of a managed Skill on the App device. Preserves independent copies and protects local changes.", properties: preview.merging([
+            "id": string(), "replace_local_changes": boolean
+        ]) { _, new in new }, required: ["id"], permission: "write", task: true),
+        .init(name: "set_skill_assignments", summary: "Preview or apply assignments for selected local Skill UUIDs and registered Agent targets. Returns a result for every entry and target.", properties: preview.merging([
+            "entry_ids": .object(["type": .string("array"), "items": string(), "minItems": .int(1), "maxItems": .int(200)]),
+            "target_ids": .object(["type": .string("array"), "items": string(), "minItems": .int(1)]),
+            "action": string(SkillAssignmentAction.allCases.map(\.rawValue)),
+            "mode": string(SkillAssignmentMode.allCases.map(\.rawValue))
+        ]) { _, new in new }, required: ["entry_ids", "target_ids", "action"], permission: "write", task: true),
+        .init(name: "import_discovered_skill", summary: "Preview or import a discovered local Skill by library UUID. The original files and external links are preserved.", properties: preview.merging(["id": string()]) { _, new in new }, required: ["id"], permission: "write", task: true),
+        .init(name: "deploy_repo_skill", summary: "Preview or install a cached repository Skill at a fixed commit to an App Agent preset. Supports a managed link or an independent copy. Existing external equivalents are preserved.", properties: selector.merging(preview) { _, new in new }.merging([
+            "skill_id": string(), "commit_sha": string(),
+            "agent": string(RepoSkillTargetPreset.allCases.map(\.rawValue)),
+            "mode": string(SkillAssignmentMode.allCases.map(\.rawValue))
+        ]) { _, new in new }, required: ["skill_id", "commit_sha", "agent"], permission: "write", network: "github_if_missing_from_library", task: true)
+    ]
+
+    private static let commonSpecs: [StarcatMCPPublicSpec] = [
+        .init(name: "list_annual_reports", summary: "List saved years and time zones for the current account, without generating or fetching.", properties: pagination),
+        .init(name: "get_annual_report", summary: "Read a saved personal annual report. Summary includes history coverage. Days, events and repositories are paged; a cache miss stays offline.", properties: pagination.merging([
+            "year": integer(1, 9999), "time_zone": string(),
+            "section": string(["summary", "days", "months", "quarters", "events", "repositories", "interpretation"])
+        ]) { _, new in new }, required: ["year", "time_zone"]),
+        .init(name: "generate_annual_report", summary: "Preview or generate a local personal report using GitHub and the current account's dated activity. Poll the task, then read the saved report.", properties: preview.merging([
+            "year": integer(1, 9999), "time_zone": string()
+        ]) { _, new in new }, required: ["year", "time_zone"], permission: "write", network: "github", task: true),
+        .init(name: "get_public_annual_report", summary: "Preview only the selected public totals and coverage from a saved report, including an empty selection.", properties: annualSelection, required: ["year", "time_zone"]),
+        .init(name: "interpret_annual_report", summary: "Preview or request AI observations for a saved report using only aggregate evidence. Execution requires consent. Read the interpretation section after completion.", properties: annualKey.merging(preview) { _, new in new }.merging(["consent": boolean]) { _, new in new }, required: ["year", "time_zone"], permission: "write", network: "configured_ai", task: true),
+        .init(name: "export_public_annual_report", summary: "Preview or render the selected public cover as PNG or JSON. Read the resulting artifact with read_export_chunk.", properties: annualSelection.merging(preview) { _, new in new }.merging(["format": string(["png", "json"])]) { _, new in new }, required: ["year", "time_zone", "format"], permission: "write", task: true),
         .init(name: "get_public_settings", summary: "Read non-secret integration settings and channel information.", properties: [:]),
         .init(name: "get_repo_health", summary: "Read the cached health snapshot without refreshing or fetching.", properties: selector),
         .init(name: "get_repo_security", summary: "Read the cached OpenSSF snapshot without fetching.", properties: selector),
@@ -98,12 +174,32 @@ enum StarcatMCPPublicCatalog {
         .init(name: "list_notifications", summary: "Read the cached notification and Issue/PR inbox without remote hydration.", properties: pagination),
         .init(name: "list_activity_timeline", summary: "Read cached notifications and Star/Unstar/Fork activity with combined filters and cursor pagination. Values within events/reasons are OR; groups are AND. Does not hydrate remote state.", properties: activityTimeline),
         .init(name: "get_notification", summary: "Read one cached notification or Issue/PR conversation.", properties: ["id": string()], required: ["id"]),
+        .init(name: "get_tag_graph", summary: "Read current-account tags and one page of tag-to-starred-repository memberships, with repository nodes for that page.", properties: tagGraphPaging),
+        .init(name: "list_repos_by_tags", summary: "Read a page of currently starred repositories carrying every supplied tag ID. Repeated IDs count once.", properties: tagGraphPaging.merging([
+            "tag_ids": .object(["type": .string("array"), "items": string(), "minItems": .int(1)])
+        ]) { _, new in new }, required: ["tag_ids"]),
         .init(name: "list_collections", summary: "Read local smart collection definitions.", properties: pagination),
         .init(name: "list_languages", summary: "Read language aggregates for Starred or Knowledge repositories.", properties: ["scope": string(["starred", "knowledge"])]),
         .init(name: "list_trending", summary: "Read cached Trending with period, language and pagination.", properties: pagination.merging([
             "period": string(["daily", "weekly", "monthly"]), "language": string()
         ]) { _, new in new }),
         .init(name: "list_discovery", summary: "Read cached Discovery repositories; never fetch missing data.", properties: pagination.merging(["query": string()]) { _, new in new }),
+        .init(name: "get_x_projects_catalog", summary: "Read the local X Projects catalog revision, counts and filters without networking.", properties: [:]),
+        .init(name: "list_x_projects", summary: "Read a local X Projects page by author ID, primary language and query. Pass the previous catalog_token for later pages.", properties: [
+            "author_id": string(), "language": string(), "query": string(), "catalog_token": string(),
+            "limit": integer(1, ListPaginationPolicy.repoCardPageSize), "offset": integer(0, Int.max)
+        ]),
+        .init(name: "get_x_project_sources", summary: "Read all cached original-post sources for a repository; a cache miss never fetches.", properties: [
+            "repo_id": integer(1, Int.max), "catalog_token": string()
+        ], required: ["repo_id"]),
+        .init(name: "refresh_x_projects_catalog", summary: "Preview a refresh, or explicitly use the connected X API to read one page per followed account. Reads use the connected X developer app's quota.",
+              properties: preview.merging(["allow_x_api": boolean]) { _, new in new }, permission: "write", network: "x_api_and_github", task: true),
+        .init(name: "list_x_projects_following", summary: "Read local follows, X connection state, history availability and last refresh issues. Never contacts X.",
+              properties: [:]),
+        .init(name: "update_x_projects_following", summary: "Preview, add, remove, refresh, or read one older page for a followed X account. Add and remove are local. Refresh and older require allow_x_api and may use the connected X developer app's quota.",
+              properties: preview.merging(["action": string(["add", "remove", "refresh", "older"]), "account": string(),
+                                          "allow_x_api": boolean]) { _, new in new },
+              required: ["action", "account"], permission: "write", network: "x_api_and_github"),
         .init(name: "list_weekly", summary: "Read cached Weekly repositories and source provenance.", properties: pagination.merging(["query": string(), "language": string()]) { _, new in new }),
         .init(name: "list_awesome_sources", summary: "Read Awesome sources, availability and subscription state.", properties: pagination),
         .init(name: "list_awesome_repos", summary: "Read cached Awesome repositories and source evidence.", properties: pagination.merging(["source_id": string()]) { _, new in new }),
@@ -152,6 +248,11 @@ enum StarcatMCPPublicCatalog {
         ], required: ["query", "repo_ids"], network: "configured_embedding_and_reranker"),
         .init(name: "start_summary", summary: "Explicitly start cached-or-generated repository summary as an App-owned task; may consume AI quota.", properties: selector.merging(preview) { _, new in new }, permission: "write", network: "configured_ai", task: true),
         .init(name: "start_tag_suggestions", summary: "Explicitly generate tag suggestions; suggestions are never automatically applied.", properties: selector.merging(preview) { _, new in new }, permission: "write", network: "configured_ai", task: true),
+        .init(name: "evaluate_system_one", summary: "Evaluate a Jev-compatible System One request with the App-selected decision engine. Returns answers synchronously; may consume AI quota and accepts model only for protocol compatibility.", properties: [
+            "state": .object(["description": .string("A string, object or array accepted by the decision protocol")]),
+            "questions": .object([:]), "assets": .object([:]), "model": string(),
+            "dry_run": .object(["type": .string("boolean"), "default": .bool(true)])
+        ], required: ["state", "questions"], permission: "write", network: "configured_decision_engine"),
         .init(name: "start_note_draft", summary: "Generate a note draft using the App README cache/download workflow. Returns a draft without saving the note.", properties: selector.merging(preview) { _, new in new }.merging([
             "include_private_notes": boolean
         ]) { _, new in new }, permission: "write", network: "github_and_configured_ai", task: true),

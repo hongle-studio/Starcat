@@ -33,6 +33,7 @@ enum ActivityCategory: String, CaseIterable, Identifiable, Sendable {
     case suggestion
     /// Undo Star 历史记录（2026-07-05），不参与「全部」聚合计算。
     case undoStar
+    case gist
 
     var id: String { rawValue }
 
@@ -47,6 +48,7 @@ enum ActivityCategory: String, CaseIterable, Identifiable, Sendable {
         case .suggestion:   return "activity.category.suggestion"
         case .undoStar:     return "activity.category.undoStar"
         case .notification: return "activity.category.notification"
+        case .gist:         return "activity.category.gist"
         }
     }
 
@@ -61,6 +63,7 @@ enum ActivityCategory: String, CaseIterable, Identifiable, Sendable {
         case .suggestion:   return String.l10n("activity.category.suggestion")
         case .undoStar:     return String.l10n("activity.category.undoStar")
         case .notification: return String.l10n("activity.category.notification")
+        case .gist:         return String.l10n("activity.category.gist")
         }
     }
 
@@ -77,6 +80,7 @@ enum ActivityCategory: String, CaseIterable, Identifiable, Sendable {
         case .suggestion:   return "#3178c6" // TypeScript blue
         case .undoStar:     return "#F05138" // Swift orange-red（与 all 同色）
         case .notification: return "#0969da" // GitHub mention blue
+        case .gist:         return "#8B86D8"
         }
     }
 
@@ -87,6 +91,7 @@ enum ActivityCategory: String, CaseIterable, Identifiable, Sendable {
 
     /// 分类对应的业务图标条目；侧栏、MetaBadge 徽标与头像角标共用同一资产。
     /// 发新版复用 releases（火箭），时间线复用 ungrouped（inbox），建议复用 ai（sparkles）。
+    /// Gist 复用 codeContext（尖括号）：与同组活动分类同一套 Lucide 线框，并表达代码片段。
     var symbol: BusinessIcon.Symbol {
         switch self {
         case .all:          return .ungrouped
@@ -98,6 +103,7 @@ enum ActivityCategory: String, CaseIterable, Identifiable, Sendable {
         case .suggestion:   return .ai
         case .undoStar:     return .undoStar
         case .notification: return .notifications
+        case .gist:         return .codeContext
         }
     }
 
@@ -164,7 +170,7 @@ extension ActivityCategory {
         switch self {
         case .star, .repository, .suggestion, .undoStar:
             return true
-        case .all, .announcement, .release, .following, .notification:
+        case .all, .announcement, .release, .following, .notification, .gist:
             return false
         }
     }

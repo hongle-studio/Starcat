@@ -33,17 +33,6 @@ struct RepoDetailView: View {
     @Environment(HomeViewModel.self) private var viewModel
     // W4 B1：取消 star 需要的依赖
     @Environment(AppDependencies.self) private var dependencies
-    // D-28 修订（2026-06-11）：原 `@Environment(\.starcatReduceMotion) reduceMotion`
-    // 移除 —— 该开关唯一消费点 `private var detailContentTransition` 已抽到
-    // `Shared/Components/DetailContentTransition.swift` 共享 modifier,reduceMotion 由
-    // modifier 内部读取,本 view 不再需要持有该 environment。
-    //
-    // 2026-06-15 修订:为支持「关闭应用内动画」用户偏好,需要再消费 reduceMotion
-    // 给 line 154 的 `.animation(.easeOut(duration: 0.4), value: detailContentID)`
-    // 与 line 544 翻译按钮 hover 切图标的 0.15s 淡入做"关动画"兜底。modifier 那
-    // 一份不动(包内闭合,view 透明),这里独立持一份是 SwiftUI Environment 的
-    // 标准模式,view 之间不共享 @Environment 实例,各 view 按需读取无副作用。
-    @Environment(\.starcatReduceMotion) private var reduceMotion
     /// v1.4 修订 (2026-06-10)：trailingActions(.share/.ai) 加 isAuthenticated 守卫的依赖。
     /// Manage 场景业务上必须登录才能看到 repo 列表（HomeViewModel 从本地 starred_repos
     /// 拉数据,登出会清 token + StarredRegistry,但本地 starred_repos 表不清,理论上多账号
@@ -88,14 +77,10 @@ struct RepoDetailView: View {
         // 布局一致（VStack(alignment: .leading) + 顶对齐），避免切换瞬间
         // 内容在 Z 轴上突然居中再回到左上。
         ZStack(alignment: .topLeading) {
-            if viewModel.selection == .smartCollectionsHome {
-                // 智能集合首页只是集合入口，不承载 repo 详情。
-                // 这里放在 `selectedRepo` 之前，是为了挡住切换时序里尚未清理的旧
-                // selectedRepoID，避免右栏继续显示上一分类的 repo 详情。
-                emptyState
-                    .id("smart-collections-home-empty")
-                    .detailContentTransition()
-            } else if let repo = viewModel.selectedRepo {
+            if let repo = viewModel.selectedRepo, !isSmartCollectionsHome {
+                // 智能集合首页不承载 repo / trending 详情：把 home 守卫并入两个详情
+                // 分支的条件，挡住切换时序里尚未清理的旧 selectedRepoID /
+                // selectedTrendingRepo，避免右栏继续显示上一分类的详情。
                 RepoDetailScaffold(
                     repo: repo,
                     viewData: RepoDetailViewData(
@@ -140,7 +125,7 @@ struct RepoDetailView: View {
                 // 会触发大量 WebContent 子进程日志并放大卡顿。Manage 同分支切 repo 现在
                 // 交给 Scaffold/ReadmeViewModel 直接切换；Trending/Activity/Weekly 仍保留
                 // 共享 transition，因为它们的 root 切换语义更依赖入场反馈。
-            } else if let trending = selectedTrendingRepo {
+            } else if let trending = selectedTrendingRepo, !isSmartCollectionsHome {
                 // R-01 §3.2.3 Phase B3（2026-06-10）：trending 详情切到 RepoDetailScaffold
                 // + TrendingDetailContent 共用骨架。`TrendingScaffoldShell` 内部维护
                 // `displayRepo` / `isLocalHit` 状态机，先查本地（已 star 拿真值，三段
@@ -160,6 +145,11 @@ struct RepoDetailView: View {
                     .id("smart-collection-panel-\(viewModel.selection.id)")
                     .detailContentTransition()
             } else {
+                // 智能集合首页与普通未选中态共用同一个空态渲染节点（同一分支 + 同一
+                // identity）。SwiftUI 的 if/else 分支各自持有结构身份：之前 home 空态
+                // 单独占一个分支（不同 .id），进入 home 时右栏空态被销毁重建，表现为
+                // 空态背景图"模糊 → 清晰"的整栏重入场。合并后空态 ↔ home 互切不再
+                // 触发 0.4s transition；home ↔ repo / trending 详情的过渡行为不变。
                 emptyState
                     .id("empty")
                     .detailContentTransition()
@@ -170,13 +160,12 @@ struct RepoDetailView: View {
         // 严格只看 `detailContentID`（Manage 分支固定为 "manage"，其它分支按内容计算），
         // 避免让 .animation 把详情页内部的状态变化（编辑标签、输入笔记、折叠 hero
         // 等）也吃进 implicit 动画，那会引起意外的全局 fade/move 副作用。
-        //
-        // duration 0.4s（21:44 从 0.28s 调大）：
-        // README WebView 启动有 100~200ms 白屏 → 加载 HTML → 渲染的延迟。
-        // 之前 0.28s 太快，transition 在 WebView 还没出内容时就结束了，肉眼几乎
-        // 看不见"轻轻落下"。0.4s 是经验值，比 README 首帧渲染稍慢一点，让用户
-        // 能明确感受到内容从上方滑入。
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: detailContentID)
+        .repositorySelectionAnimation(value: detailContentID)
+    }
+
+    /// 智能集合首页守卫：home 只承载集合入口总览，不显示 repo / trending 详情。
+    private var isSmartCollectionsHome: Bool {
+        viewModel.selection == .smartCollectionsHome
     }
 
     /// 当前 detail 内容的标识符，用作 `.animation(_:value:)` 的触发 key。
@@ -185,18 +174,14 @@ struct RepoDetailView: View {
     /// Manage 与其它详情类型切换时，外层才运行 0.4 秒 transition，避免把
     /// README / 标签 / 笔记内部更新误纳入整页隐式动画。
     private var detailContentID: String {
-        if viewModel.selection == .smartCollectionsHome { return "smart-collections-home-empty" }
+        // 智能集合首页与普通空态共用右栏空态节点，统一返回 "empty"：
+        // 空态 ↔ home 互切不再触发 0.4s 整栏动画。
+        if isSmartCollectionsHome { return "empty" }
         if viewModel.selectedRepo != nil { return "manage" }
         if let id = selectedTrendingRepo?.id { return "trending-\(id)" }
         if viewModel.selection.isSmartCollectionDetailContext { return "smart-collection-panel-\(viewModel.selection.id)" }
         return "empty"
     }
-
-    // D-28 修订（2026-06-11）：原 `private var detailContentTransition` 已抽到
-    // `Shared/Components/DetailContentTransition.swift` 暴露成 `.detailContentTransition()`
-    // modifier,4 详情页（manage / trending / activity / weekly）共享同一份非对称 transition
-    // 配置(insertion: opacity + offset y:14 / removal: opacity / reduceMotion 兜底)。
-    // 详细设计见共享文件文件头注释段。
 
     // R-01 §3.2.3：performUnstar / errorAlertBinding 已迁移到 StarActionService 单点维护
     // （RepoDetailView 不再持有 unstar 业务逻辑）。
@@ -316,6 +301,8 @@ struct ReadmeStateView: View {
     @Environment(AppDependencies.self) private var dependencies
     @Environment(\.starcatReduceMotion) private var reduceMotion
 
+    @Environment(\.repoSubscriberCountRefresh) private var subscriberCountRefresh
+
     /// 相对时间 helper 需要显式 `\.locale`，否则 formatter 会回到系统语言。
     /// 已挂 `appLocaleEnvironment()` 的子树自动拿到正确值。
     @Environment(\.locale) private var locale
@@ -363,6 +350,8 @@ struct ReadmeStateView: View {
     /// 非 Manage README 详情页传入 repo 后，自动复用 Star History 加载与底部兜底。
     /// nil 表示调用方自行提供 `starHistoryRenderState` / `onApproachingBottom`。
     let starHistoryRepo: Repo?
+    /// 外层负责正文退场时，切仓后不能再次展示旧 README。
+    let parentHandlesRepositoryTransition: Bool
     let onRetry: @MainActor @Sendable () -> Void
     /// 未登录用户点击"登录"按钮时的回调
     let onLogin: () -> Void
@@ -379,6 +368,7 @@ struct ReadmeStateView: View {
         starHistoryRenderState: ReadmeStarHistoryRenderState = .empty,
         onApproachingBottom: @escaping () -> Void = {},
         starHistoryRepo: Repo? = nil,
+        parentHandlesRepositoryTransition: Bool = false,
         onRetry: @escaping @MainActor @Sendable () -> Void,
         onLogin: @escaping () -> Void
     ) {
@@ -390,6 +380,7 @@ struct ReadmeStateView: View {
         self.starHistoryRenderState = starHistoryRenderState
         self.onApproachingBottom = onApproachingBottom
         self.starHistoryRepo = starHistoryRepo
+        self.parentHandlesRepositoryTransition = parentHandlesRepositoryTransition
         self.onRetry = onRetry
         self.onLogin = onLogin
     }
@@ -405,6 +396,7 @@ struct ReadmeStateView: View {
         let html: String
         let cachedAt: Date
         let identity: String
+        let repositoryIdentity: String
         let baseURL: URL?
         var target: RepositoryMarkdownLinkTarget? = nil
     }
@@ -442,20 +434,39 @@ struct ReadmeStateView: View {
     var body: some View {
         @Bindable var markdownNavigation = markdownNavigation
         let currentDocument = currentReadmeDocument
+        let parentRetiredDocument = parentRetiredReadmeDocument
 
         ZStack(alignment: .topLeading) {
             if let presentedDocument = retainedReadmeDocument {
                 loadedReadmeContent(presentedDocument)
-                    .opacity(isReadmeContentVisible ? 1 : 0)
-                    .blur(radius: reduceMotion || isReadmeContentVisible ? 0 : 10)
-                    .allowsHitTesting(isReadmeContentVisible && presentedDocument.identity == currentDocument?.identity)
-                    .accessibilityHidden(!isReadmeContentVisible || presentedDocument.identity != currentDocument?.identity)
+                    .opacity(isReadmeContentVisible && !parentRetiredDocument ? 1 : 0)
+                    .blur(radius: reduceMotion || (isReadmeContentVisible && !parentRetiredDocument) ? 0 : 10)
+                    .transaction { transaction in
+                        if parentRetiredDocument {
+                            transaction.animation = nil
+                            transaction.disablesAnimations = true
+                        }
+                    }
+                    .allowsHitTesting(
+                        isReadmeContentVisible && !parentRetiredDocument
+                            && presentedDocument.identity == currentDocument?.identity
+                    )
+                    .accessibilityHidden(
+                        !isReadmeContentVisible || parentRetiredDocument
+                            || presentedDocument.identity != currentDocument?.identity
+                    )
                     .zIndex(0)
             }
 
-            if isReadmeSkeletonVisible {
+            if isReadmeSkeletonVisible || parentRetiredDocument {
                 readmePlaceholder
                     .transition(readmePlaceholderTransition)
+                    .transaction { transaction in
+                        if parentRetiredDocument {
+                            transaction.animation = nil
+                            transaction.disablesAnimations = true
+                        }
+                    }
                     .zIndex(1)
             }
 
@@ -541,7 +552,7 @@ struct ReadmeStateView: View {
             identity: "\(refreshCommandIdentity)-\(readmeVM.isRefreshing)-\(isMarkdownRefreshing)",
             title: String.l10n("commands.actions.refreshCurrentDetail"),
             isEnabled: !readmeVM.isRefreshing && !isMarkdownRefreshing,
-            action: retryReadme
+            action: refreshDetail
         )
         .onChange(of: translationSyncKey, initial: true) { _, _ in
             syncSharedTranslationToCurrentRepo()
@@ -577,6 +588,22 @@ struct ReadmeStateView: View {
         "\(refreshCommandIdentity)|database:\(dependencies.databaseScopeRevision)"
     }
 
+    /// 外层已完成正文退场。仅在仓库变化时跳过重复退场，同仓文档切换仍由阅读器负责。
+    private var parentRetiredReadmeDocument: Bool {
+        Self.parentRetiredReadmeDocument(
+            enabled: parentHandlesRepositoryTransition,
+            retainedRepository: retainedReadmeDocument?.repositoryIdentity,
+            currentRepository: refreshCommandIdentity
+        )
+    }
+
+    static func parentRetiredReadmeDocument(
+        enabled: Bool, retainedRepository: String?, currentRepository: String
+    ) -> Bool {
+        guard enabled, let retainedRepository else { return false }
+        return retainedRepository != currentRepository
+    }
+
     private var scopedMarkdownDocument: RepositoryMarkdownNavigation.Document? {
         markdownNavigation.scopeIdentity == markdownScopeIdentity ? markdownNavigation.document : nil
     }
@@ -606,7 +633,15 @@ struct ReadmeStateView: View {
     /// 请求已在 VM 中立即开始；这里仅等旧页退场再更新 DOM，保持同一个 WKWebView。
     /// HTML 到达后仅等当前 documentID 的正文 DOM 与布局就绪，不等媒体；取消的任务不得发布旧快照。
     private func handOffReadmeDocument() async {
-        if retainedReadmeDocument != nil {
+        if parentRetiredReadmeDocument {
+            // 父级正文入场和 task 重启可能在同一帧，必须先无动画遮住已退场的旧 README。
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isReadmeContentVisible = false
+                isReadmeSkeletonVisible = true
+            }
+        } else if retainedReadmeDocument != nil {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 withAnimation(.easeOut(duration: reduceMotion ? 0.06 : 0.12), completionCriteria: .removed) {
                     isReadmeContentVisible = false
@@ -679,6 +714,12 @@ struct ReadmeStateView: View {
         }
     }
 
+    /// 正文链接仍按文件刷新，仓库 README 的刷新才同时更新仓库计数。
+    private func refreshDetail() {
+        if scopedMarkdownDocument == nil { subscriberCountRefresh?.perform() }
+        retryReadme()
+    }
+
     /// 切换 repo 时 `state` 可能仍停留在上一个 `.loaded`（onChange 晚于 body 一帧）；
     /// 此时只显示不透明骨架，避免叠在旧 WebView 上。
     private var showsReadmePlaceholder: Bool {
@@ -701,6 +742,7 @@ struct ReadmeStateView: View {
                 html: document.html,
                 cachedAt: document.loadedAt,
                 identity: "\(markdownScopeIdentity)|markdown:\(document.identity)|retry:\(readmeRetryGeneration)",
+                repositoryIdentity: refreshCommandIdentity,
                 baseURL: document.target.contentBaseURL,
                 target: document.target
             )
@@ -709,6 +751,7 @@ struct ReadmeStateView: View {
             html: html,
             cachedAt: cachedAt,
             identity: "\(markdownScopeIdentity)|\(readmeVM.activeDocumentID ?? "unidentified")|retry:\(readmeRetryGeneration)",
+            repositoryIdentity: refreshCommandIdentity,
             baseURL: baseURL
         )
     }
@@ -969,6 +1012,8 @@ struct ReadmeStateView: View {
                     translationSourceDocumentKey = documentKey
                     translationSourceSnapshot = snapshot
                 },
+                // 有翻译控件的文档才是消费者；语言版 README 也走同一控件判定。
+                translationMode: translationControl(for: document.target)?.settings.readmeTranslationMode,
                 starHistoryRenderState: document.target == nil ? effectiveStarHistoryRenderState : .empty,
                 onApproachingBottom: approachingBottom,
                 onDocumentReady: receiveReadmeReady,
@@ -1223,7 +1268,7 @@ struct ReadmeStateView: View {
             font: .caption2,
             frameSize: 18,
             tooltip: String.l10n("readme.refresh"),
-            action: retryReadme
+            action: refreshDetail
         )
     }
 }
@@ -1626,9 +1671,9 @@ struct ReadmeTranslationFooterButton: View {
 private struct StatItem: View {
     let label: LocalizedStringKey
     let value: Int?
+    let introductionKey: RepoStatCountKey
     let systemImage: String
     let tint: Color
-    @Environment(\.locale) private var locale
 
     var body: some View {
         VStack(alignment: .center, spacing: 2) {
@@ -1636,8 +1681,7 @@ private struct StatItem: View {
                 Image(systemName: systemImage)
                     .foregroundStyle(tint)
                     .font(.system(size: 14))
-                Text(value.map { $0.formatted(.number.locale(locale)) } ?? "-")
-                    .monospacedDigit()
+                RepoMetadataCountLabel(count: value, introductionKey: introductionKey)
                     .font(.system(size: 14, weight: .medium))
             }
             Text(label)
@@ -1681,192 +1725,333 @@ private struct DateStatItem: View {
 
 struct WatchersMenu: View {
     let repo: Repo
+    let loadsMissingSubscriberCount: Bool
     @Environment(AppDependencies.self) private var dependencies
-    /// Watchers 图标用 StatSemanticColor.watchers 紫色(light/dark 双主题)。
     @Environment(\.colorScheme) private var colorScheme
-    
-    enum WatchState: Equatable {
-        case loading
-        case participating // un-watched (default)
-        case allActivity // subscribed: true, ignored: false
-        case ignore // subscribed: false, ignored: true
-        case custom // other states
-        case error
-    }
-    
-    @State private var watchState: WatchState = .loading
-    @State private var loadedRepoId: Int64?
-    
+    @State private var isPresented = false
+
     var body: some View {
-        Menu {
-            switch watchState {
-            case .loading:
-                Text("watch.loading")
-            case .error:
-                Button("action.retry") {
-                    Task { await fetchSubscription() }
-                }
-            default:
-                Button {
-                    Task { await updateSubscription(subscribed: false, ignored: false) }
-                } label: {
-                    if watchState == .participating {
-                        Label("watch.participating", systemImage: "checkmark")
-                    } else {
-                        Text("watch.participating")
-                    }
-                }
-
-                Button {
-                    Task { await updateSubscription(subscribed: true, ignored: false) }
-                } label: {
-                    if watchState == .allActivity {
-                        Label("watch.allActivity", systemImage: "checkmark")
-                    } else {
-                        Text("watch.allActivity")
-                    }
-                }
-
-                Button {
-                    Task { await updateSubscription(subscribed: false, ignored: true) }
-                } label: {
-                    if watchState == .ignore {
-                        Label("watch.ignore", systemImage: "checkmark")
-                    } else {
-                        Text("watch.ignore")
-                    }
-                }
-
-                Divider()
-
-                Button {
-                    if let url = URL(string: "\(repo.htmlUrl)/watchers") {
-                        NSWorkspace.shared.open(url)
-                    }
-                } label: {
-                    Label("watch.viewOnGithub", systemImage: "safari")
-                }
-            }
-        } label: {
-            StatItem(label: "repo.stats.watchers", value: repo.subscribersCount, systemImage: "eye.fill", tint: StatSemanticColor.watchers.resolved(colorScheme: colorScheme))
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .fixedSize()
-        // 2026-06-02 dong4j 要求统一 hover 反馈：跟 Stars / Forks 一样加
-        // `.pressableHover()`，让用户感知 Watchers 数字是可点击的（点开下拉菜单）。
-        .pressableHover()
-        .help("repo.watch")
-        // D-37（2026-06-29）：原来用 `.simultaneousGesture(TapGesture())` 想做"打开菜单才懒加载",
-        // 但 macOS Menu label 内部 button 优先消费 tap event,挂在外层的 .onEnded 在 Menu 上不可靠
-        // 触发,导致 fetchSubscription Task 永远不启动,watchState 永远停在 .loading。
-        // 改回 `.task(id: repo.id)`,cache 命中就跳过;跟工程内 9+ 个其他 section 同款 lifecycle。
-        // .task 在 view 离开 / repo 切换时会自动 cancel 旧任务,符合"切换 repo 不抢网络"原意。
-        .task(id: repo.id) {
-            if WatchSubscriptionSessionCache.state(for: repo.id) == nil {
-                // Watch 状态不影响详情首屏。稍后再请求，避免与 README / 本地关系查询
-                // 同时争抢卡片点击后的关键窗口；连续切换会自动取消旧 task。
-                try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled else { return }
-                await fetchSubscription()
-            } else {
-                applyCachedSubscriptionState()
-            }
-        }
-    }
-    
-    @discardableResult
-    private func applyCachedSubscriptionState() -> Bool {
-        if let cached = WatchSubscriptionSessionCache.state(for: repo.id) {
-            watchState = cached
-            loadedRepoId = repo.id
-            return true
-        }
-        // GitHub Watch 状态只在用户打开菜单时才需要；切换 repo 不再自动打
-        // `/subscription`，避免详情切换路径抢网络和触发额外状态更新。
-        watchState = .loading
-        loadedRepoId = nil
-        return false
-    }
-
-    private func fetchSubscription() async {
-        let requestedRepoId = repo.id
-        if loadedRepoId == requestedRepoId, watchState != .error {
-            return
-        }
-        watchState = .loading
-        do {
-            let dto = try await dependencies.apiClient.getSubscription(owner: repo.owner, repo: repo.name)
-            let resolvedState: WatchState
-            if dto.subscribed {
-                resolvedState = .allActivity
-            } else if dto.ignored {
-                resolvedState = .ignore
-            } else {
-                resolvedState = .custom
-            }
-            guard repo.id == requestedRepoId else { return }
-            watchState = resolvedState
-            loadedRepoId = requestedRepoId
-            WatchSubscriptionSessionCache.set(resolvedState, for: requestedRepoId)
-        } catch NetworkError.notFound {
-            // 404 在 GitHub Watch API 是预期行为：表示用户对这个 repo 没有显式
-            // 订阅记录、保持默认 Participating 级别（不是"repo 不存在"）。
-            // 完整语义见 `StarsAPI.getSubscription` 的 doc comment。
-            guard repo.id == requestedRepoId else { return }
-            watchState = .participating
-            loadedRepoId = requestedRepoId
-            WatchSubscriptionSessionCache.set(.participating, for: requestedRepoId)
-        } catch {
-            guard repo.id == requestedRepoId else { return }
-            watchState = .error
-        }
-    }
-    
-    private func updateSubscription(subscribed: Bool, ignored: Bool) async {
-        let repoId = repo.id
-        let previousState = watchState
-        watchState = .loading
-        do {
-            if !subscribed && !ignored {
-                try await dependencies.apiClient.deleteSubscription(owner: repo.owner, repo: repo.name)
-                guard repo.id == repoId else { return }
-                watchState = .participating
-            } else {
-                let dto = try await dependencies.apiClient.putSubscription(
-                    owner: repo.owner,
-                    repo: repo.name,
-                    subscribed: subscribed,
-                    ignored: ignored
+        RepoSubscriberCountView(repo: repo, loadsIfMissing: loadsMissingSubscriberCount) { count in
+            Button {
+                isPresented = true
+            } label: {
+                StatItem(
+                    label: "repo.stats.watchers",
+                    value: count,
+                    introductionKey: .init(repo.fullName, .subscribers),
+                    systemImage: "eye.fill",
+                    tint: StatSemanticColor.watchers.resolved(colorScheme: colorScheme)
                 )
-                guard repo.id == repoId else { return }
-                if dto.subscribed {
-                    watchState = .allActivity
-                } else if dto.ignored {
-                    watchState = .ignore
-                } else {
-                    watchState = .custom
-                }
             }
-            WatchSubscriptionSessionCache.set(watchState, for: repoId)
-            loadedRepoId = repoId
-        } catch {
-            AppLog.sync.error("Update subscription failed: \(error.localizedDescription, privacy: .public)")
-            watchState = previousState
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .fixedSize()
+            .pressableHover(scale: 1)
+            .help("repo.watch")
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                RepoWatchOptions(repo: repo)
+                    .id("\(dependencies.authSession.state.user?.id ?? 0):\(repo.fullName.lowercased())")
+                    .appLocaleEnvironment()
+            }
         }
     }
 }
 
-@MainActor
-private enum WatchSubscriptionSessionCache {
-    private static var states: [Int64: WatchersMenu.WatchState] = [:]
+/// 面板保留异步结果，直到用户关闭。每次打开按当前账号读取，避免在账号间复用关注状态。
+private struct RepoWatchOptions: View {
+    let repo: Repo
+    @Environment(AppDependencies.self) private var dependencies
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.starcatReduceMotion) private var reduceMotion
+    @Environment(\.repoSubscriberCountRefresh) private var subscriberCountRefresh
 
-    static func state(for repoId: Int64) -> WatchersMenu.WatchState? {
-        states[repoId]
+    private enum Mode: CaseIterable {
+        case participating, allActivity, ignore
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .participating: "watch.participating"
+            case .allActivity: "watch.allActivity"
+            case .ignore: "watch.ignore"
+            }
+        }
+
+        var description: LocalizedStringKey {
+            switch self {
+            case .participating: "watch.participating.description"
+            case .allActivity: "watch.allActivity.description"
+            case .ignore: "watch.ignore.description"
+            }
+        }
+
+        static func from(_ subscription: GitHubSubscriptionDTO) -> Self? {
+            if subscription.subscribed { return .allActivity }
+            if subscription.ignored { return .ignore }
+            return nil
+        }
     }
 
-    static func set(_ state: WatchersMenu.WatchState, for repoId: Int64) {
-        states[repoId] = state
+    private enum Subscription: Equatable {
+        case loading
+        case loaded(Mode?)
+        case needsAuthorization
+        case loadFailed
+    }
+
+    private enum Operation: Equatable {
+        case load
+        case save(Mode)
+    }
+
+    private enum Feedback: Equatable {
+        case saved, saveFailed
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .saved: "watch.updateSuccess"
+            case .saveFailed: "watch.updateFailed"
+            }
+        }
+    }
+
+    @State private var subscription: Subscription = .loading
+    @State private var operation: Operation? = .load
+    @State private var feedback: Feedback?
+    @State private var discussionsEnabled: Bool?
+
+    private var selectedMode: Mode? {
+        guard case .loaded(let mode) = subscription else { return nil }
+        return mode
+    }
+
+    private var canChangeMode: Bool {
+        guard case .loaded = subscription else { return false }
+        return operation == nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("repo.stats.watchers")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Mode.allCases, id: \.self) { mode in
+                    modeRow(mode, isSelected: mode == selectedMode)
+                }
+            }
+            .disabled(!canChangeMode)
+
+            if dependencies.authSession.state.isAuthenticated {
+                subscriptionStatus
+            } else {
+                Button("action.login") {
+                    dismiss()
+                    dependencies.authSession.requestLoginSheet()
+                }
+            }
+
+            Divider()
+            customEvents
+            Divider()
+            Label("watch.listRestriction", systemImage: "info.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 320, alignment: .leading)
+        .padding(12)
+        // 覆盖原生浮层的透底材质，避免仓库内容影响文字对比度。
+        .background(Color(nsColor: .windowBackgroundColor))
+        .task(id: operation) {
+            guard let operation, dependencies.authSession.state.isAuthenticated else { return }
+            await perform(operation)
+        }
+        .task {
+            await loadDiscussionAvailability()
+        }
+    }
+
+    /// 勾选标记始终占位，悬停只绘制高亮，避免选中与未选中行的文字错位。
+    private func modeRow(_ mode: Mode, isSelected: Bool) -> some View {
+        Button {
+            if isSelected {
+                feedback = .saved
+            } else {
+                operation = .save(mode)
+            }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 14)
+                    .opacity(isSelected ? 1 : 0)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(mode.title)
+                        .font(.subheadline.weight(.semibold))
+                    Text(mode.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 8)
+            .background {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.accentColor.opacity(isSelected ? 0.12 : 0))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .inlineActionHover()
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var subscriptionStatus: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if operation != nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("watch.loading").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                switch subscription {
+                case .needsAuthorization:
+                    Text("activity.notification.missingScope.subtitle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("activity.notification.missingScope.action") {
+                        let session = dependencies.authSession
+                        dismiss()
+                        Task {
+                            await session.signOut()
+                            session.requestLoginSheet()
+                        }
+                    }
+                case .loadFailed:
+                    Text("watch.loadFailed")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("action.retry") { operation = .load }
+                case .loaded:
+                    if let feedback {
+                        Label(feedback.title, systemImage: feedback == .saved ? "checkmark.circle" : "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .transition(.opacity)
+                    }
+                case .loading:
+                    EmptyView()
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: feedback)
+    }
+
+    private var customEvents: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("watch.custom.title")
+                .font(.subheadline.weight(.semibold))
+            TagChipFlowLayout(constrainsItemWidth: true) {
+                eventChip("repo.issues.entry.title", systemImage: "exclamationmark.circle")
+                eventChip("watch.custom.event.pullRequests", systemImage: "arrow.triangle.pull")
+                eventChip("repo.stats.releases", systemImage: "tag")
+                eventChip(
+                    "watch.custom.event.discussions", systemImage: "bubble.left.and.bubble.right",
+                    isUnavailable: discussionsEnabled == false
+                )
+                eventChip("watch.custom.event.securityAlerts", systemImage: "shield")
+            }
+            if discussionsEnabled == false {
+                Text("watch.custom.discussionsDisabled")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("watch.custom.instructions")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let url = URL(string: repo.htmlUrl) {
+                Link("watch.custom.openSettings", destination: url)
+                    .font(.caption)
+            }
+        }
+    }
+
+    /// 复用语言筛选的胶囊表面，事件在 GitHub 网页内编辑。
+    private func eventChip(_ title: LocalizedStringKey, systemImage: String, isUnavailable: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .frame(width: 14, height: 14)
+                .accessibilityHidden(true)
+            Text(title)
+                .lineLimit(1)
+        }
+        .font(.caption)
+        .modifier(TagChipSurface(color: isUnavailable ? .secondary : .accentColor, isSelected: false))
+        .opacity(isUnavailable ? 0.65 : 1)
+        .help(Text(title))
+    }
+
+    /// 复用仓库资料的缓存策略，讨论状态读取不阻塞前三个订阅档位。
+    private func loadDiscussionAvailability() async {
+        let metadata = try? await dependencies.apiClient.repo(owner: repo.owner, repo: repo.name)
+        guard !Task.isCancelled else { return }
+        discussionsEnabled = metadata?.hasDiscussions
+    }
+
+    /// 面板关闭、切仓库或切账号会取消任务，避免旧请求回写状态。
+    private func perform(_ requestedOperation: Operation) async {
+        defer { operation = nil }
+        feedback = nil
+        do {
+            let api = dependencies.apiClient
+            switch requestedOperation {
+            case .load:
+                let mode: Mode?
+                do {
+                    let response = try await api.getSubscription(owner: repo.owner, repo: repo.name)
+                    mode = Mode.from(response)
+                } catch NetworkError.notFound {
+                    mode = .participating
+                }
+                try Task.checkCancellation()
+                subscription = .loaded(mode)
+            case .save(let mode):
+                let confirmedMode: Mode?
+                if mode == .participating {
+                    try await api.deleteSubscription(owner: repo.owner, repo: repo.name)
+                    confirmedMode = .participating
+                } else {
+                    let response = try await api.putSubscription(
+                        owner: repo.owner, repo: repo.name,
+                        subscribed: mode == .allActivity, ignored: mode == .ignore
+                    )
+                    confirmedMode = Mode.from(response)
+                }
+                try Task.checkCancellation()
+                subscription = .loaded(confirmedMode)
+                feedback = confirmedMode == mode ? .saved : .saveFailed
+                if confirmedMode == mode { subscriberCountRefresh?.perform() }
+            }
+        } catch GitHubWatchSubscriptionError.missingNotificationsScope {
+            guard !Task.isCancelled else { return }
+            subscription = .needsAuthorization
+        } catch {
+            guard !Task.isCancelled else { return }
+            AppLog.sync.error("Repository watch action failed: \(error.localizedDescription, privacy: .private)")
+            switch requestedOperation {
+            case .load: subscription = .loadFailed
+            case .save: feedback = .saveFailed
+            }
+        }
     }
 }
 

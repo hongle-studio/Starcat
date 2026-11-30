@@ -34,6 +34,7 @@ final class RepoSkillStore {
     private let database: any DatabaseManaging
     private let publicAPI: any GitHubAPIClientProtocol
     private let privateAPI: any GitHubAPIClientProtocol
+    private let repositoryAccess: RepositoryAccessService?
     private let privateDownloader: any RepoFileDownloading
     private let publicDownloader: any RepoFileDownloading
     @ObservationIgnored private var epoch: UInt64 = 0
@@ -59,13 +60,15 @@ final class RepoSkillStore {
         publicAPI: any GitHubAPIClientProtocol,
         privateAPI: any GitHubAPIClientProtocol,
         publicDownloader: any RepoFileDownloading = RepoFileDownloader(),
-        privateDownloader: any RepoFileDownloading
+        privateDownloader: any RepoFileDownloading,
+        repositoryAccess: RepositoryAccessService? = nil
     ) {
         self.database = database
         self.publicAPI = publicAPI
         self.privateAPI = privateAPI
         self.publicDownloader = publicDownloader
         self.privateDownloader = privateDownloader
+        self.repositoryAccess = repositoryAccess
     }
 
     /// 账号数据库内的扫描摘要跨启动恢复；重开库后旧 writer 永远不能指向新账号。
@@ -158,7 +161,7 @@ final class RepoSkillStore {
                 db, sql: "SELECT payload FROM repo_skill_scans WHERE repo_id = ?", arguments: [repo.id]
             ) else { return nil }
             // 读库队列完成解码，主线程只接收当前仓库的已解析快照。
-            return try? JSONDecoder().decode(RepoSkillScan.self, from: data)
+            return try? JSONDecoder().decode(RepoSkillScan.self, from: CacheJSONCodec.unpack(data))
         }
         try Task.checkCancellation()
         guard epoch == expected, !isChangingAccount else { throw CancellationError() }
@@ -175,7 +178,7 @@ final class RepoSkillStore {
             pending = []
         }
         var seen: Set<Int64> = []
-        candidateRepos = candidates.filter { seen.insert($0.id).inserted }
+        candidateRepos = candidates.filter { $0.accessState == .accessible && seen.insert($0.id).inserted }
         candidateRepos.forEach { remember($0) }
         let eligible = Set(candidateRepos.map(\.id))
         pending.removeAll { !eligible.contains($0.id) || presence(for: $0) != .unknown }
@@ -239,16 +242,17 @@ final class RepoSkillStore {
             }
             if let value, value.isFresh(for: source) { return value }
         }
+        let current = try await repositoryAccess?.accessibleRepository(source) ?? source
+        guard requestedEpoch == epoch, !isChangingAccount else { throw CancellationError() }
+        guard current.accessState == .accessible else { throw NetworkError.notFound }
+        if let task = inflight[repo.id], !task.isCancelled {
+            return try await consume(task, repositoryID: repo.id, onUpdate: onUpdate)
+        }
         let expected = epoch
         let writer = database.writer
         let token = UUID()
         // 关窗后立即重开时，上一轮取消可能尚未收尾；它的 partial 不能成为新扫描的缓存回退。
         let previousSummary = scanningIDs.contains(repo.id) ? nil : summaries[repo.id]
-        let api = repo.isPrivate ? privateAPI : publicAPI
-        let scanner = RepoSkillScanner(
-            api: api, downloader: repo.isPrivate ? privateDownloader : publicDownloader,
-            cacheScope: api.fileTreeCacheScope
-        )
         scanningIDs.insert(repo.id)
         scanTokens[repo.id] = token
         errors[repo.id] = nil
@@ -264,8 +268,18 @@ final class RepoSkillStore {
                 }
             }
             do {
+                // The scan may read multiple paths and raw files. Resolve the current path by ID
+                // before storing any of that content under this repository's local identity.
+                let verified = try await self.repositoryAccess?.verify(current) ?? current
+                guard verified.accessState == .accessible else { throw NetworkError.notFound }
+                let api = try await self.repositoryAccess?.client(for: verified)
+                    ?? (verified.isPrivate ? self.privateAPI : self.publicAPI)
+                let scanner = RepoSkillScanner(
+                    api: api, downloader: verified.isPrivate ? self.privateDownloader : self.publicDownloader,
+                    cacheScope: api.fileTreeCacheScope
+                )
                 let value = try await scanner.scan(
-                    source, treeBudget: force ? 256 : 64, manifestBudget: force ? 1_000 : 200
+                    verified, treeBudget: force ? 256 : 64, manifestBudget: force ? 1_000 : 200
                 ) { value in
                     Task { @MainActor [weak self] in
                         self?.publishPartial(value, repositoryID: repo.id, epoch: expected, token: token)
@@ -301,11 +315,7 @@ final class RepoSkillStore {
                     if previousPresence != self.presence(for: source) { self.revision &+= 1 }
                 } else {
                     self.errors[repo.id] = error.localizedDescription
-                    try? await writer.write { db in
-                        try db.execute(sql: "DELETE FROM repo_skill_scans WHERE repo_id = ?", arguments: [repo.id])
-                    }
-                    guard self.epoch == expected, self.scanTokens[repo.id] == token else { throw CancellationError() }
-                    self.summarySnapshots[repo.id] = nil
+                    self.summarySnapshots[repo.id] = previousSummary
                     self.revision &+= 1
                 }
                 throw error
@@ -346,7 +356,7 @@ final class RepoSkillStore {
     /// 大正文和文件清单的 JSON 编码必须在通用执行器完成，主线程只提交数据库异步写入。
     @concurrent private nonisolated static func encode(_ value: RepoSkillScan) async throws -> Data {
         try Task.checkCancellation()
-        return try JSONEncoder().encode(value)
+        return try CacheJSONCodec.pack(JSONEncoder().encode(value))
     }
 
     func downloader(for repo: Repo) -> any RepoFileDownloading {

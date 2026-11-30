@@ -56,6 +56,9 @@ final class AppDependencies {
     let apiClient: any GitHubAPIClientProtocol
     let oauthService: any GithubOAuthServiceProtocol
     let authSession: AuthSession
+    let gistService: GistService
+    let gistAuthorization: GistAuthorization
+    let gistWorkspace: GistWorkspace
     let syncManager: SyncManager
     /// Stars 完成后的后台工作拥有独立生命周期，不延长主窗口同步状态。
     @ObservationIgnored private var starsSyncFollowUp: StarsSyncFollowUpCoordinator?
@@ -74,8 +77,12 @@ final class AppDependencies {
     /// Week 3 引入：HomeView 在初始化时需要复用这个 repository 构建 ViewModel。
     /// D-01：注入类型从 struct 改为协议，便于测试替换为 Mock。
     let repoRepository: any RepoRepositoryProtocol
+    let repositoryAccessService: RepositoryAccessService
     /// Skill 扫描证据、后台补查与详情读取共用同一份本机索引。
     let repoSkillStore: RepoSkillStore
+    /// 详情、管理窗口与 MCP 复用评估任务、账号边界和报告。
+    let skillEvaluation: SkillEvaluationService
+    let publicMCPTasks: StarcatMCPTaskStore
     /// 公开 Star 数据贡献旁路；失败不得改变同步和 UI 状态。
     let dataContributionCoordinator: DataContributionCoordinator
     /// Settings 只读取开关真值，不暴露 Outbox 或网络状态。
@@ -178,6 +185,8 @@ final class AppDependencies {
     let knowledgeBaseMetadataSnapshotCache = KnowledgeBaseMetadataSnapshotCache()
     /// 洞察中栏与详情栏共用的实时 SQLite 快照 Provider。
     let myInsightsSnapshotProvider: any MyInsightsSnapshotProviding
+    /// 账号年报读取和主动生成共享同一服务，快照随用户库保存。
+    let annualReports: AnnualReportService
     /// 仓库洞察远端数据集的 SQLite SWR 缓存。
     let repositoryInsightsCache: any RepositoryInsightsCaching
     /// 仓库 Star 历史的本地优先合并仓库；公开远端与本机精确点在此统一。
@@ -215,6 +224,8 @@ final class AppDependencies {
     let githubIssueSummaryStore = GitHubNotificationIssueSummaryStore(persistenceCache: .shared)
     /// 单仓 AI 摘要的进程内会话表。按 repo 保留生成 Task 与 UI 状态，切换详情不取消。
     let repoAIInsightSessionStore: RepoAIInsightSessionStore
+    /// Labs 决策引擎的 Jev 兼容执行器；CLI / MCP / HTTP 只调用这一个入口。
+    let decisionSystemOneService: DecisionSystemOneService
     let aiBackgroundBillingAlerts: AIBackgroundBillingAlerts
     /// RepoContextPacker 的共享入口。单仓 AI 与知识库 RAG 必须复用同一缓存、设置和临时目录清理约束。
     let repoAIContextProvider: RepoAIContextProvider
@@ -278,6 +289,7 @@ final class AppDependencies {
 
     /// 与用户 Stars、普通 Discovery 和 Awesome 目录隔离的 Linux.do 公共来源缓存。
     let linuxDoStore: LinuxDoStore
+    let xProjectsStore: XProjectsStore
 
     /// Awesome 精选目录、账户订阅、自定义来源和来源证据的本地优先仓储。
     /// 与普通 Discovery bulk 分开，避免用户按需订阅的长清单进入全量探索缓存。
@@ -958,6 +970,9 @@ final class AppDependencies {
 
         let api = GitHubAPIClient()
         self.apiClient = api
+        self.annualReports = AnnualReportService(database: db) { accountID, range in
+            try await api.annualContributions(accountID: accountID, range: range)
+        }
 
         let oauth: any GithubOAuthServiceProtocol
         if Self.useMockOAuth {
@@ -983,6 +998,13 @@ final class AppDependencies {
             distributionGate: distributionGate
         )
         self.authSession = session
+        let gistAPI = GistAPI()
+        let gistService = GistService(database: db, api: gistAPI) { [weak session] in
+            session?.currentGistCredential()
+        }
+        self.gistService = gistService
+        self.gistAuthorization = GistAuthorization(session: session, api: gistAPI)
+        self.gistWorkspace = GistWorkspace(service: gistService)
 
         // 集中式 401 处理：任何 GitHub API 调用映射出 401 → 失效会话 → 自动回登录页。
         // api 是 actor，回调通过 Task 异步注入；首个真实网络请求发生在启动恢复（.task）之后，
@@ -1131,27 +1153,93 @@ final class AppDependencies {
         // HOM-201 P2-3:缓存指标计数器。无 IO 无依赖,构造即用,注入 ReadmeAPI。
         let metrics = ReadmeMetrics()
         self.readmeMetrics = metrics
+        let projectAPIClient = GitHubAPIClient(
+            tokenProvider: ProjectAccessTokenProvider(session: projectAccessSession)
+        )
+        self.projectGitHubAPIClient = projectAPIClient
+        let repositoryAccessService = RepositoryAccessService(
+            repository: repo,
+            accountID: { [weak session, db] in
+                guard let id = session?.state.user?.id, db.currentUserId == id else { return nil }
+                return id
+            },
+            clientForRepository: { target in
+                if target.isPrivate {
+                    let project = try await userProjectRepository.fetchProject(repoID: target.id)
+                    if project?.authorizationSource == .oauth { return api }
+                    return projectAPIClient
+                }
+                return api
+            }
+        )
+        self.repositoryAccessService = repositoryAccessService
         self.readmeAPI = ReadmeAPI(
             client: api,
             repository: readmeRepo,
             trendingRepository: trendingReadmeRepo,
             inflightTracker: inflightTracker,
-            metrics: metrics
+            metrics: metrics,
+            repositoryAccess: repositoryAccessService
         )
-        let projectAPIClient = GitHubAPIClient(
-            tokenProvider: ProjectAccessTokenProvider(session: projectAccessSession)
-        )
-        self.projectGitHubAPIClient = projectAPIClient
-        self.repoSkillStore = RepoSkillStore(
+        let repoSkills = RepoSkillStore(
             database: db, publicAPI: api, privateAPI: projectAPIClient,
-            privateDownloader: RepoFileDownloader(tokenProvider: ProjectAccessTokenProvider(session: projectAccessSession))
+            privateDownloader: RepoFileDownloader(tokenProvider: ProjectAccessTokenProvider(session: projectAccessSession)),
+            repositoryAccess: repositoryAccessService
+        )
+        self.repoSkillStore = repoSkills
+        let publicTasks = StarcatMCPTaskStore()
+        self.publicMCPTasks = publicTasks
+        // 只有 Direct 可建立本机库句柄。SkillLibraryStore 到首次读写才真正打开数据库。
+        let evaluationLibrary = try? SkillLibraryStore(distributionGate: distributionGate)
+        var installPreview: (root: URL, preferences: UserDefaults)?
+        #if DEBUG
+        // 首装验收使用同一个安装器。只隔离工具目录、候选和偏好，仍可使用本机 Skill。
+        if distributionGate.isAvailable(.skillManagement),
+           ProcessInfo.processInfo.environment["STARCAT_PREVIEW_SKILL_EVALUATOR_INSTALL"] == "1" {
+            let name = "Starcat-SkillEvaluator-Preview-\(UUID().uuidString)"
+            if let preferences = UserDefaults(suiteName: name) {
+                installPreview = (FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true),
+                                  preferences)
+            }
+        }
+        #endif
+        let discoversInstalledTools = installPreview == nil
+        self.skillEvaluation = SkillEvaluationService(
+            gate: distributionGate, tasks: publicTasks,
+            defaults: installPreview?.preferences ?? .standard,
+            account: { db.currentUserId.map(String.init) ?? "_anonymous" },
+            providers: { settings.aiProviderProfiles },
+            readKey: { try KeychainManager.shared.loadAIKey(forProvider: $0) },
+            source: { target in
+                switch target {
+                case .repository(let repo, _):
+                    SkillEvaluationSnapshotter(store: nil, downloader: repoSkills.downloader(for: repo))
+                case .library:
+                    SkillEvaluationSnapshotter(store: evaluationLibrary, downloader: RepoFileDownloader())
+                }
+            },
+            verifyTarget: { target in
+                guard case .repository(let repo, let skill) = target else { return }
+                guard session.state.user?.id == db.currentUserId,
+                      let scan = try await repoSkills.cachedScan(for: repo),
+                      scan.commitSHA == skill.commitSHA, scan.skills.contains(skill) else {
+                    throw SkillEvaluationFailure("input")
+                }
+            },
+            installer: installPreview.map { SkillEvaluationInstaller(root: $0.root) } ?? .init(),
+            installedCandidates: {
+                guard discoversInstalledTools else { return [] }
+                return SkillEvaluationRunner.installedCandidates(home: FileManager.default.homeDirectoryForCurrentUser,
+                                                                environment: ProcessInfo.processInfo.environment)
+            }
         )
         self.projectReadmeAPI = ReadmeAPI(
             client: projectAPIClient,
             repository: readmeRepo,
             trendingRepository: trendingReadmeRepo,
             inflightTracker: inflightTracker,
-            metrics: metrics
+            metrics: metrics,
+            repositoryAccess: repositoryAccessService
         )
         let readmePrefetchRepo = ReadmePrefetchRepository(database: db)
         self.readmePrefetchRepository = readmePrefetchRepo
@@ -1181,6 +1269,11 @@ final class AppDependencies {
             settings: self.settings,
             readmeRepository: readmeRepo
         )
+        let decisionSystemOneService = DecisionSystemOneService(
+            engineRegistry: decisionEngineRegistry,
+            settings: self.settings
+        )
+        self.decisionSystemOneService = decisionSystemOneService
         let decisionTagSuggestionRouter = DecisionTagSuggestionRouter(
             decisionProvider: repositoryDecisionService,
             settings: self.settings
@@ -1208,7 +1301,8 @@ final class AppDependencies {
             settings: self.settings,
             repoAIContextProvider: repoAIContextProvider,
             entitlementGate: self.entitlementGate,
-            tagSuggestionRouter: decisionTagSuggestionRouter
+            tagSuggestionRouter: decisionTagSuggestionRouter,
+            repositoryAccess: repositoryAccessService
         )
         self.repoAIInsightService = aiInsight
         self.diskChatHistoryStore = .shared
@@ -1249,7 +1343,9 @@ final class AppDependencies {
         self.githubStarListRepository = githubStarListRepo
         self.githubStarListSyncService = GitHubStarListSyncService(
             apiClient: api,
-            repository: githubStarListRepo
+            repository: githubStarListRepo,
+            repoRepository: repo,
+            repositoryAccess: repositoryAccessService
         )
         self.repoNoteRepository = GRDBRepoNoteRepository(database: db)
         self.undoStarHistoryRepository = GRDBUndoStarHistoryRepository(database: db)
@@ -1414,7 +1510,8 @@ final class AppDependencies {
             },
             cleanupService: repositoryUnstarCleanupService,
             homeRefresher: nil,
-            activityRepository: self.userRepoActivityRepository
+            activityRepository: self.userRepoActivityRepository,
+            repositoryAccess: repositoryAccessService
         )
         self.starActionService = starActionSvc
 
@@ -1483,7 +1580,8 @@ final class AppDependencies {
             deviceStore: mcpDeviceStore,
             facade: mcpFacade,
             writeFacade: mcpWriteFacade,
-            notificationService: notificationService
+            notificationService: notificationService,
+            decisionSystemOneService: decisionSystemOneService
         )
 
         // 2026-06-12 向量索引改进：摘要生成成功后触发单 repo 向量重建。
@@ -1553,6 +1651,13 @@ final class AppDependencies {
         let discoveryRepo = DiscoveryRepository(api: discoveryAPIInstance, database: db)
         self.discoveryRepository = discoveryRepo
         self.linuxDoStore = LinuxDoStore(repository: LinuxDoRepository(api: discoveryAPIInstance))
+        let xAuthorization = XProjectsAuthorization()
+        let xCollector = XProjectsCollector(github: api, authorization: xAuthorization)
+        self.xProjectsStore = XProjectsStore(
+            repository: XProjectsRepository(api: discoveryAPIInstance),
+            following: XProjectsRepository(following: xCollector.collect),
+            authorization: xAuthorization
+        )
         self.exploreCatalogStore = ExploreCatalogStore(repository: discoveryRepo)
         let awesomeRepository = AwesomeRepository(api: discoveryAPIInstance, database: db)
         self.awesomeRepository = awesomeRepository
@@ -1585,11 +1690,25 @@ final class AppDependencies {
 
         // MUL-176 followup：UI 共享状态总线，sidebar 与 HomeView 通过它读 total / 选中项目。
         self.weeklySelectionService = WeeklySelectionService()
-        self.activityCategoryCountService = ActivityCategoryCountService(
+        let activityCategoryCountService = ActivityCategoryCountService(
             defaults: .standard,
             accountID: db.currentUserId
         )
-        self.activityCategoryCountService.configure(undoStarRepository: self.undoStarHistoryRepository)
+        self.activityCategoryCountService = activityCategoryCountService
+        activityCategoryCountService.configure(undoStarRepository: self.undoStarHistoryRepository)
+        activityCategoryCountService.configureGistCount { [gistService] in
+            do {
+                return try await gistService.cachedCount(.mine)
+            } catch is CancellationError {
+                return nil
+            } catch let error as GistError where error == .notSignedIn || error == .missingScope {
+                return 0
+            } catch {
+                return nil
+            }
+        }
+        // 不捕获 self：init 尚未结束。启动时先读当前账号库，打开活动前侧栏就能显示数量。
+        Task { await activityCategoryCountService.refreshGistCount() }
         self.sidebarAnimationCoordinator = SidebarAnimationCoordinator()
         self.weeklyLanguageStore = WeeklyLanguageStore(api: weeklyAPIInstance)
 
@@ -1623,7 +1742,8 @@ final class AppDependencies {
         // 与对话 VM 共享同一份 `itemCount` / `totalBytes` observable 派生量。
         self.wikiContextService = WikiContextService(
             cache: self.diskWikiCache,
-            fetcher: wikiAPIInstance
+            fetcher: wikiAPIInstance,
+            repoRepository: repo
         )
         self.wikiKnowledgeBackfillCoordinator = WikiKnowledgeBackfillCoordinator(
             repoRepository: repo,
@@ -1670,7 +1790,8 @@ final class AppDependencies {
             subscriptionRepo: releaseSubRepo,
             releaseRepo: releaseRecordRepo,
             repoRepo: repo,
-            repoNoteRepo: self.repoNoteRepository
+            repoNoteRepo: self.repoNoteRepository,
+            repositoryAccess: repositoryAccessService
         )
         self.releaseMonitor = monitor
         self.releasePoller = ReleasePoller(monitor: monitor, notificationService: notificationService)
@@ -1710,7 +1831,7 @@ final class AppDependencies {
             repository: healthRepo,
             releaseRepository: releaseRecordRepo,
             openSSFRepository: openSSFRepo,
-            repoRepository: repo,
+            repositoryAccess: repositoryAccessService,
             apiClient: api
         )
         self.repoHealthService = healthService
@@ -1726,7 +1847,8 @@ final class AppDependencies {
                 } catch {
                     AppLog.general.warning("OpenSSF-triggered Health refresh failed for \(repo.fullName, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
-            }
+            },
+            repositoryAccess: repositoryAccessService
         )
         self.openSSFScoreService = openSSFService
         self.openSSFScoreStore = OpenSSFScoreStore(service: openSSFService)
@@ -1891,7 +2013,8 @@ final class AppDependencies {
             retryMemberships: { [starListSyncService = self.githubStarListSyncService] in
                 _ = await starListSyncService.retryPendingLocalMemberships()
             },
-            refreshDerivedData: { [ragIndexBuilder = self.knowledgeRAGIndexBuilder, widgetRefreshCoordinator = self.widgetRefreshCoordinator, screensaverRefreshCoordinator = self.screensaverRefreshCoordinator, repositorySpotlightService] userID in
+            refreshDerivedData: { [ragIndexBuilder = self.knowledgeRAGIndexBuilder, widgetRefreshCoordinator = self.widgetRefreshCoordinator, screensaverRefreshCoordinator = self.screensaverRefreshCoordinator, repositorySpotlightService, repositoryAccessService] userID in
+                await repositoryAccessService.recheckPending(account: userID)
                 guard !Task.isCancelled, currentStarsAccountID() == userID else { return }
                 await ragIndexBuilder.refreshMetadataForKnowledgeRepos()
                 guard !Task.isCancelled, currentStarsAccountID() == userID else { return }
@@ -1904,6 +2027,9 @@ final class AppDependencies {
         )
         self.starsSyncFollowUp = followUp
         mcpFacade.publicCapabilities = StarcatMCPPublicFacade(dependencies: self, facade: mcpFacade)
+        self.syncManager.onStarsMissingAfterFullSync = { [repositoryAccessService] userID, ids in
+            repositoryAccessService.scheduleChecks(forMissingStars: ids, account: userID)
+        }
         self.syncManager.onSyncSettled = { [session, followUp] userID, trigger in
             guard let user = session.state.user, user.id == userID else { return }
             followUp.schedule(userID: userID, login: user.login, retryPendingMemberships: trigger == .manual)
@@ -1932,9 +2058,20 @@ final class AppDependencies {
         // 错误处理：reopen 失败仅记日志不向上抛——AuthSession 不关心 DB 细节,
         // 而且失败状态下 currentPool 仍指向旧 pool（reopen 实现保证），用户至少
         // 还能看到自己的数据，不会进入"无 DB 可用"的死状态。
+        // 只捕获 DatabaseManager 实例而非 self：闭包挂在 session 上，
+        // session 又被 self 强持，捕获 self 会成环。换号走 reopen 复用同一实例，捕获安全。
+        session.activeDatabaseUserID = { [db] in db.currentUserId }
         session.onUserSessionChanged = { [weak self] userId in
             guard let self else { return }
+            // P2-11：账号切换屏障整体区间；DatabaseManager 的 database.open /
+            // database.migrate 会作为嵌套子区间落在其中，Instruments 按嵌套解读。
+            let barrier = PerformanceTracer.shared.begin(.accountSwitchBarrier)
+            defer { PerformanceTracer.shared.end(barrier) }
             // 先等公共任务真实退出，再让任何领域服务切换数据库，避免旧账号句柄串库。
+            self.skillEvaluation.beginAccountChange()
+            self.gistAuthorization.cancel()
+            self.gistWorkspace.reset()
+            await self.gistService.prepareForAccountChange()
             await mcpFacade.publicCapabilities?.prepareForAccountChange()
             // 启动校验 401 不经过 onSignOut；在共用会话出口清理，覆盖退出和凭据失效。
             if userId == nil { self.profileExtrasService.reset() }
@@ -2013,6 +2150,12 @@ final class AppDependencies {
                 await self.screensaverRefreshCoordinator.publishReady()
             }
             mcpFacade.publicCapabilities?.finishAccountChange(succeeded: didSwitchDatabase)
+            self.skillEvaluation.finishAccountChange(succeeded: didSwitchDatabase)
+            self.gistService.finishAccountChange(succeeded: didSwitchDatabase)
+            // Gist 本地读取要等切号屏障结束。activate 里那次可能仍被挡下，这里再读当前账号库。
+            if didSwitchDatabase {
+                await self.activityCategoryCountService.refreshGistCount()
+            }
         }
 
         // 启动期 reload：异步 Task，不阻塞 init。测试 host 跳过避免触发 DB 启动期成本。
@@ -2060,6 +2203,7 @@ final class AppDependencies {
     func switchUserDatabase(to userId: Int64?) async throws {
         let previousUserId = database.currentUserId
         if previousUserId != userId {
+            await annualReports.resetForAccountChange()
             await repoShareTaskStore.resetForAccountChange()
             await repoSkillStore.resetForAccountChange()
             await RepoFileTreeSessionCache.shared.reset()
@@ -2136,6 +2280,7 @@ final class AppDependencies {
                 await self.dailyRecommendationPreparation.suspendAndWait()
                 try await self.dailyRecommendationStore.clearForFactoryReset(accountID: target.userID)
                 try await self.dailyRecommendationExplanationStore.clearForFactoryReset(accountID: target.userID)
+                self.xProjectsStore.prepareForLocalReset()
             },
             releaseCurrentSession: { [authSession] in
                 await authSession.signOut()
@@ -2246,6 +2391,7 @@ final class AppDependencies {
         case .discovery:
             await discoveryAPI.updateBaseURL(target)
             await linuxDoStore.providerDidChange()
+            await xProjectsStore.providerDidChange()
         case .history: await starHistoryAPI.updateBaseURL(target)
         }
 
@@ -2307,6 +2453,7 @@ final class AppDependencies {
         case .discovery:
             await discoveryAPI.updateAPIKey(resolved)
             await linuxDoStore.providerDidChange()
+            await xProjectsStore.providerDidChange()
         case .history: await starHistoryAPI.updateAPIKey(resolved)
         }
 

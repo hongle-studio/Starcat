@@ -31,8 +31,13 @@ struct RecommendationHistoryListView: View {
         VStack(spacing: 0) {
             filterBar
             Divider()
-            content
-                .animation(.easeOut(duration: reduceMotion ? 0.12 : 0.18), value: store.hasLoadedState)
+            MiddleListPresentation(
+                showsSkeleton: accountID != nil
+                    && (store.errorKey == nil || store.hasLoadedState)
+                    && (!store.hasLoadedState || !model.hasPreparedHistory(for: scope))
+            ) {
+                content
+            }
         }
         .task(id: scope) {
             model.activate(scope: scope)
@@ -77,21 +82,16 @@ struct RecommendationHistoryListView: View {
         if accountID == nil {
             ContentUnavailableView("sidebar.loginPrompt", systemImage: "person.crop.circle")
         } else if !store.hasLoadedState {
-            if store.errorKey != nil {
-                ContentUnavailableView {
-                    Label("error.loadFailed", systemImage: "exclamationmark.triangle")
-                } actions: {
-                    Button("action.retry") {
-                        Task {
-                            guard let accountID else { return }
-                            await store.loadPreferences(accountID: accountID, scopeRevision: dependencies.databaseScopeRevision)
-                            rebuild()
-                        }
+            ContentUnavailableView {
+                Label("error.loadFailed", systemImage: "exclamationmark.triangle")
+            } actions: {
+                Button("action.retry") {
+                    Task {
+                        guard let accountID else { return }
+                        await store.loadPreferences(accountID: accountID, scopeRevision: dependencies.databaseScopeRevision)
+                        rebuild()
                     }
                 }
-            } else {
-                RepoSkeletonListView(rowCount: 8)
-                    .transition(.opacity)
             }
         } else {
             if store.errorKey == "recommendations.daily.saveFailed" {
@@ -111,13 +111,13 @@ struct RecommendationHistoryListView: View {
                 }
             } else {
                 historyList
-                    .transition(.opacity)
             }
         }
     }
 
     private var historyList: some View {
         let rows = model.rows
+        let presentationQuery = "recommendation:\(model.paginationIdentity)"
         return List {
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, entry in
                 Button {
@@ -132,21 +132,17 @@ struct RecommendationHistoryListView: View {
                 .contextMenu { feedbackActions(entry) }
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
-                .listRowReveal(index: index, snapshotID: model.revision)
-                .automaticListPagination(
-                    appearingIndex: index, visibleItemCount: rows.count,
-                    loadedItemCount: rows.count, hasMore: model.hasMore, isLoading: false,
-                    identity: model.paginationIdentity.uuidString
-                ) { model.loadMore() }
+                .repoCardListRow(id: entry.id, index: index)
             }
         }
         .listStyle(.inset)
         .alternatingRowBackgrounds()
         .scrollContentBackground(.hidden)
-        .id(model.paginationIdentity)
-        .automaticListPaginationFill(
+        .repoCardListViewport(query: "recommendation:\(scope):\(model.publishedQuery)", ids: rows.map(\.id))
+        .linuxDoSourceBadges(for: rows.compactMap { $0.item?.repoID })
+        .automaticListPagination(
             visibleItemCount: rows.count, loadedItemCount: rows.count,
-            hasMore: model.hasMore, isLoading: false, identity: model.paginationIdentity.uuidString
+            hasMore: model.hasMore, isLoading: false, identity: presentationQuery, sourceRevision: model.revision
         ) { model.loadMore() }
     }
 

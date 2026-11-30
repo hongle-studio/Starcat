@@ -121,10 +121,6 @@ struct WeeklySourceFilter: Identifiable, Hashable, Sendable {
         source?.rawValue
     }
 
-    func matches(_ item: WeeklyFeedItem) -> Bool {
-        guard let source else { return true }
-        return item.sourceTypes.contains(source)
-    }
 }
 
 /// 仓库在某个来源下的最新代表事件。通用字段供列表与详情使用，来源私有 payload
@@ -393,7 +389,7 @@ struct WeeklyFeedRepoDTO: Decodable, Equatable, Sendable {
             stars: try c.decodeIfPresent(Int.self, forKey: .stars) ?? 0,
             forks: try c.decodeIfPresent(Int.self, forKey: .forks) ?? 0,
             watchers: try c.decodeIfPresent(Int.self, forKey: .watchers) ?? 0,
-            subscribers: try c.decodeIfPresent(Int.self, forKey: .subscribers) ?? 0,
+            subscribers: try c.decodeIfPresent(Int.self, forKey: .subscribers),
             topics: try c.decodeIfPresent([String].self, forKey: .topics) ?? [],
             homepage: try decodeOptionalURL(c, forKey: .homepage),
             licenseSpdx: try c.decodeIfPresent(String.self, forKey: .licenseSpdx),
@@ -603,17 +599,15 @@ struct WeeklyFeedItem: Identifiable, Equatable, Sendable {
 // MARK: - Query parameters
 
 struct WeeklyFeedQuery: Equatable, Sendable {
-    let source: WeeklySourceFilter
     let language: String?
     let sort: WeeklyFeedSort
     let order: WeeklyFeedOrder
     let page: Int
     let pageSize: Int
-    /// “全部”仍受长期偏好约束；非 nil 时通过后端现有 source 多值参数表达。
+    /// 临时多选或“全部”下的启用来源；nil 表示使用完整目录。
     let allowedSources: [String]?
 
     init(
-        source: WeeklySourceFilter = .all,
         language: String? = nil,
         sort: WeeklyFeedSort = .defaultOrder,
         order: WeeklyFeedOrder = .desc,
@@ -621,7 +615,6 @@ struct WeeklyFeedQuery: Equatable, Sendable {
         pageSize: Int = WeeklyAPI.defaultPageSize,
         allowedSources: [String]? = nil
     ) {
-        self.source = source
         self.language = language
         self.sort = sort
         self.order = order

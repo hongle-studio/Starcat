@@ -97,20 +97,16 @@ final class HomeViewModel {
                 DispatchQueue.main.async { [weak self] in
                     self?.skipListRowReveal = false
                 }
-            } else if isGitHubStarListSwitchLoading {
-                isGitHubStarListSwitchLoading = false
             }
-
             if effectiveGlobalFilterState.wikiAvailabilityFilter == .unknown,
                !effectiveGlobalFilterState.hasInsightsDrillDownFilters,
-               let cached = listCache[selection], !cached.isExpired {
-                if isGitHubStarListSwitchLoading { isGitHubStarListSwitchLoading = false }
+               let cached = listCache[selection] {
                 self.rawItems = cached.rawItems
                 self.statusMap = cached.statusMap
                 self.libraryStateMap = cached.libraryStateMap
                 self.applyView()             // items / itemsRevision 同步就位
                 if self.isLoading { self.isLoading = false }
-                if self.isRefreshing { self.isRefreshing = false }    // 只用缓存瞬切；真实变更路径再显式 force refresh。
+                isRefreshing = cached.isExpired
                 if self.loadError != nil { self.loadError = nil }
                 #if DEBUG
                 AppLog.ui.notice("[switch-cat] T0' eager cache load done (items=\(self.items.count)) +\(Self.msSinceT0, format: .fixed(precision: 1))ms")
@@ -124,29 +120,15 @@ final class HomeViewModel {
                 AppLog.ui.notice("[switch-cat] T0' eager DB snapshot load done (items=\(self.items.count)) +\(Self.msSinceT0, format: .fixed(precision: 1))ms")
                 #endif
             } else if isKnownEmptyGitHubStarListSelection {
-                if isGitHubStarListSwitchLoading { isGitHubStarListSwitchLoading = false }
                 // Sidebar 计数已经确认目标分组为空时，立即进入空态，避免先渲染上一组 repo。
                 reloadCoordinator.cancelAll()
-                rawItems = []
-                filteredSorted = []
-                visibleRepoTotalCount = 0
-                currentPage = 1
-                hasMore = false
-                statusMap = [:]
-                libraryStateMap = [:]
-                if !items.isEmpty {
-                    items = []
-                    itemsRevision &+= 1
-                }
+                clearCategoryItems()
                 if self.isLoading { self.isLoading = false }
                 if self.isRefreshing { self.isRefreshing = false }
                 if self.loadError != nil { self.loadError = nil }
             } else {
-                if selection.isGitHubStarListContext {
-                    isGitHubStarListSwitchLoading = true
-                }
-                // 无缓存或过期 → 切到骨架屏，等 reloadItems 拉新数据。
-                // 这里同步设 isLoading=true，避免「先渲列表壳一帧再渲骨架屏」的闪烁。
+                // 旧分类的行不能充当新分类的刷新快照。同步撤掉旧行，冷加载失败也能进入错误态。
+                clearCategoryItems()
                 if !self.isLoading { self.isLoading = true }
                 if self.isRefreshing { self.isRefreshing = false }
                 if self.loadError != nil { self.loadError = nil }
@@ -156,6 +138,23 @@ final class HomeViewModel {
             if !searchQuery.isEmpty { searchQuery = "" }
             // 切换分类时清除临时置顶卡片：置顶语义只对「定位时所在分类」的列表有意义。
             temporaryPinnedRepo = nil
+        }
+    }
+
+    /// 分类缺少可展示快照时使行、总量与分页游标同时失效，同分类刷新不走这里。
+    private func clearCategoryItems() {
+        rawItems = []
+        filteredSorted = []
+        visibleRepoTotalCount = 0
+        currentPage = 1
+        hasMore = false
+        publishedListQuery = nil
+        appendFailed = false
+        statusMap = [:]
+        libraryStateMap = [:]
+        if !items.isEmpty {
+            items = []
+            itemsRevision &+= 1
         }
     }
 
@@ -221,18 +220,12 @@ final class HomeViewModel {
     /// 用户会看到明显闪烁。这个旁路只覆盖仓库分组切换，排序 / 过滤仍保留原快照动画。
     private(set) var skipListRowReveal = false
 
-    /// GitHub Stars List 分组切换期间的短暂占位状态。
-    ///
-    /// 从 0 repo 分组切到有数据分组时，`items` 在 DB 返回前仍为空；若直接走通用 loading
-    /// 分支会闪一下骨架屏 / 空态。这里让 View 层显示透明占位，等 rows 到位后直接显示列表。
-    private(set) var isGitHubStarListSwitchLoading = false
-
     /// R-07（2026-06-15）：客户端分页 —— 当前已展示到第几页（1-based）。
     /// `items.count` ≈ `currentPage * pageSize`（最后一页可能不足）。
     private(set) var currentPage: Int = 1
 
     /// R-07：是否还有更多页可追加。
-    /// `RepoListView` 根据这个值决定是否 attach `.onAppear` 触发 `loadMoreIfNeeded()`。
+    /// `RepoListView` 按当前尾部可见位置决定是否请求下一页。
     private(set) var hasMore: Bool = false
 
     /// 自动分页统一观察的 busy 状态；数据库 append 也必须暴露，否则尾部 row 在该阶段出现后
@@ -241,18 +234,19 @@ final class HomeViewModel {
         isLoading || isRefreshing || isDatabasePageAppendInFlight
     }
 
-    /// 同步刷新扩张了一个用户已经滚到底的列表时，视图需要主动补一页。
-    ///
-    /// 这里必须区分“真实的深滚动恢复”和“首次首页从无数据变成有下一页”：后者如果也自动
-    /// load more，就会出现 40 条先上屏、紧接着 80 条再次发布的“双刷新”体感。
-    private(set) var shouldRecoverPaginationAfterRefresh = false
+    var listQuery: String {
+        "manage:\(activeUserID ?? 0):\(makeReloadIdentity(forceRefresh: false).hashValue)"
+    }
+    private(set) var publishedListQuery: String?
+    private(set) var appendFailed = false
+    var isAppendingListPage: Bool { isDatabasePageAppendInFlight }
+    var loadedListOffset: Int { isDatabasePagingActive ? databasePageOffset : items.count }
+    private var databasePageOffset = 0
+    private var databasePageIDs: Set<Int64> = []
+    private var pageWindows = RepoCardPageWindows<String>()
 
-    /// R-07：客户端分页页大小。
-    ///
-    /// R-07.5：Manage 已改成 DB `OFFSET + append` 后，单页查询和状态读取成本稳定；
-    /// 把 pageSize 从 20 提到 40，可以把 1800+ 仓库滚到底的 append 次数近似减半。
-    /// SwiftUI List 仍只渲染可见行，多保留 20 条模型数据属于明确的空间换时间。
-    static let pageSize: Int = 40
+    /// 数据库 OFFSET 和内存切片使用同一中栏页大小。
+    static let pageSize = ListPaginationPolicy.repoCardPageSize
 
     /// Manage 普通分类的数据库分页模式。
     ///
@@ -263,17 +257,12 @@ final class HomeViewModel {
     /// - Cmd+A 这类全集语义改走轻量 projection（见 `selectionSnapshotsForCurrentQuery`）。
     private var isDatabasePagingActive = false
 
-    /// DB 分页已经把 UI 快照限制在几十行，不再需要通过 `.id(itemsRevision)` 强制销毁整棵 List。
-    /// 复杂智能集合仍保留旧 identity 策略，避免全量内存排序时产生大量 row move diff。
-    var listSnapshotIdentity: Int {
-        isDatabasePagingActive ? 0 : itemsRevision
-    }
-
     /// DB 分页追加中的轻量互斥。
     ///
     /// 列表尾部 row 的 `.onAppear` 在快速滚动/布局回收时可能连续触发；这里避免同一个
     /// offset 被重复查询并追加两次。它不参与 UI 渲染，只保护加载管线。
-    private var isDatabasePageAppendInFlight = false
+    private var databaseAppendGeneration: UInt64?
+    private var isDatabasePageAppendInFlight: Bool { databaseAppendGeneration != nil }
 
     /// W4-4 D2：原始 fetch 结果（未经 filter / sort）。
     /// `items` 是 rawItems 的派生 — sort / filter 改变时只需重跑 `applyView()` 而不必重 fetch。
@@ -304,7 +293,10 @@ final class HomeViewModel {
     /// - selectedRepo（值）通过 computed property 从 items 派生即可。
     var selectedRepoID: Int64? {
         didSet {
-            guard selectedRepoID != nil, selectedRepoID != oldValue else { return }
+            guard selectedRepoID != oldValue else { return }
+            consumedRepoListScrollRequestRevision = repoListScrollRequestRevision
+            requestedRepoListScrollID = nil
+            guard selectedRepoID != nil else { return }
             PerformanceTracer.shared.mark(.repoDetailSelectionRequested)
         }
     }
@@ -327,6 +319,11 @@ final class HomeViewModel {
     /// `onChange`；目标页加载又可能重建 List，使一次性布尔值在行挂载前被消费。
     /// 独立 revision 让每次导航都有稳定事件，同时不影响用户手动点击列表行。
     private(set) var repoListScrollRequestRevision: UInt64 = 0
+    private var consumedRepoListScrollRequestRevision: UInt64 = 0
+    private var requestedRepoListScrollID: Int64?
+    var hasPendingRepoListScrollRequest: Bool {
+        repoListScrollRequestRevision != consumedRepoListScrollRequestRevision && requestedRepoListScrollID == selectedRepoID
+    }
 
     /// 侧栏后台摘要等外部入口请求「展开当前详情页 AI 面板」。
     ///
@@ -776,6 +773,7 @@ final class HomeViewModel {
     private(set) var githubStarListCounts: [String: Int] = [:]
     /// 虚拟「未分组」计数。
     private(set) var githubStarListUngroupedCount: Int = 0
+    private(set) var githubStarListAccessibleUngroupedCount: Int = 0
     /// 确定性 GitHub 限制导致的跨轮次跳过集合；预检和多选入口只读这份 Sidebar 快照。
     private(set) var githubStarListAIAutoIgnoredRepoIDs: Set<Int64> = []
     /// repo id → GitHub List ids。右键菜单只读这份随 Sidebar 一起刷新的快照，
@@ -1590,7 +1588,7 @@ final class HomeViewModel {
     ///
     /// 搜索词参与等值判断，但不会写入日志；日志只输出无用户数据的 selection kind、generation
     /// 和固定 ReloadReason。这样既能准确合并同一查询，也不会把用户输入泄露到诊断日志。
-    private struct ReloadIdentity: Equatable {
+    private struct ReloadIdentity: Hashable {
         let selection: SidebarItem
         let filters: RepoListFilters
         let sortOption: RepoSortOption
@@ -1599,7 +1597,7 @@ final class HomeViewModel {
         let searchMode: SmartSearchMode
         let pageIntent: PageIntent
 
-        enum PageIntent: Equatable {
+        enum PageIntent: Hashable {
             case initial
             case append
             case jump(Int)
@@ -1814,6 +1812,10 @@ final class HomeViewModel {
         visibleRepoTotalCount = 0
         currentPage = 1
         hasMore = false
+        publishedListQuery = nil
+        pageWindows = RepoCardPageWindows()
+        appendFailed = false
+        databaseAppendGeneration = nil
         itemsRevision &+= 1
 
         totalCount = 0
@@ -1838,6 +1840,7 @@ final class HomeViewModel {
         githubStarLists = []
         githubStarListCounts = [:]
         githubStarListUngroupedCount = 0
+        githubStarListAccessibleUngroupedCount = 0
         githubStarListAIAutoIgnoredRepoIDs = []
         githubStarListIDsByRepo = [:]
         githubStarListAIRulesByListID = [:]
@@ -1888,7 +1891,7 @@ final class HomeViewModel {
     /// 智能集合/语义搜索等复杂路径仍走旧的内存派生。
     private func reloadOrApplyCurrentManageView(preservingSidebarLanguageCounts: Bool = false) {
         let actionGeneration = reloadCoordinator.beginAction()
-        guard currentRepoListScopeForDatabasePaging() != nil, !isSearching else {
+        guard currentRepoListScopeForDatabasePaging() != nil else {
             let task = Task { [weak self] in
                 guard let self else { return }
                 if self.effectiveGlobalFilterState.wikiAvailabilityFilter != .unknown {
@@ -1955,6 +1958,7 @@ final class HomeViewModel {
             async let githubListsResult = fetchGitHubStarLists()
             async let githubListCountsResult = fetchGitHubStarListCounts()
             async let githubUngroupedCountResult = fetchGitHubStarListUngroupedCount()
+            async let accessibleUngrouped = fetchGitHubStarListUngroupedCount(accessibleOnly: true)
             async let githubAssignmentsResult = fetchGitHubStarListAssignments()
             async let githubAIRulesResult = fetchGitHubStarListAIRules()
             async let githubAutoIgnoredResult = fetchGitHubStarListAIAutoIgnoredRepos()
@@ -1975,6 +1979,7 @@ final class HomeViewModel {
             self.githubStarLists = try await githubListsResult
             self.githubStarListCounts = try await githubListCountsResult
             self.githubStarListUngroupedCount = try await githubUngroupedCountResult
+            self.githubStarListAccessibleUngroupedCount = try await accessibleUngrouped
             let githubAssignments = try await githubAssignmentsResult
             self.githubStarListIDsByRepo = githubAssignments.mapValues { Set($0.map(\.id)) }
             self.githubStarListAIRulesByListID = Dictionary(
@@ -2042,6 +2047,7 @@ final class HomeViewModel {
             async let listsResult = fetchGitHubStarLists()
             async let countsResult = fetchGitHubStarListCounts()
             async let ungroupedCountResult = fetchGitHubStarListUngroupedCount()
+            async let accessibleUngrouped = fetchGitHubStarListUngroupedCount(accessibleOnly: true)
             async let assignmentsResult = fetchGitHubStarListAssignments()
             async let rulesResult = fetchGitHubStarListAIRules()
             async let autoIgnoredResult = fetchGitHubStarListAIAutoIgnoredRepos()
@@ -2049,6 +2055,7 @@ final class HomeViewModel {
             githubStarLists = try await listsResult
             githubStarListCounts = try await countsResult
             githubStarListUngroupedCount = try await ungroupedCountResult
+            githubStarListAccessibleUngroupedCount = try await accessibleUngrouped
             let assignments = try await assignmentsResult
             githubStarListIDsByRepo = assignments.mapValues { Set($0.map(\.id)) }
             githubStarListAIRulesByListID = Dictionary(
@@ -2095,6 +2102,22 @@ final class HomeViewModel {
 
         guard !selection.isTrending else { return }
         await reloadItems(forceRefresh: true)
+    }
+
+    /// Apply access changes in place so the selected row and local-reading pane stay mounted.
+    func refreshRepositoryAccess(repoID: Int64) async {
+        guard let current = try? await repository.findById(repoID) else { return }
+        listCache.removeAll()
+        clearDatabaseSnapshots()
+        if let index = items.firstIndex(where: { $0.id == repoID }) { items[index] = current }
+        if let index = filteredSorted.firstIndex(where: { $0.id == repoID }) { filteredSorted[index] = current }
+        if let index = rawItems.firstIndex(where: { $0.id == repoID }) { rawItems[index] = current }
+        if let count = try? await fetchGitHubStarListUngroupedCount(accessibleOnly: true) {
+            githubStarListAccessibleUngroupedCount = count
+        }
+        if let ignored = try? await fetchGitHubStarListAIAutoIgnoredRepos() {
+            githubStarListAIAutoIgnoredRepoIDs = Set(ignored.map(\.repoId))
+        }
     }
 
     /// Health / OpenSSF 的后台写入可能改变“有数据 / 无数据”筛选成员关系或分数排序。
@@ -2179,35 +2202,267 @@ final class HomeViewModel {
     }
 
     /// 统计规则命中仓库数（scope 查询 + 完整 rule filter）。
+    ///
+    /// 单规则入口每次新建共享缓存；总览页多条规则的批量入口见数组版
+    /// `countRepos(matching:)`，同一批内共享重复取数。
     func countRepos(matching rule: SmartCollectionRule) async throws -> Int {
-        let (repos, semanticHitMap) = try await fetchRepos(matching: rule)
+        try await countRepos(matching: rule, sharing: SmartCollectionCountBatch())
+    }
+
+    /// 批量统计多条规则命中数，按输入顺序返回。
+    ///
+    /// **为什么共享**：逐条调单规则版会为每条规则重复执行规则无关查询（状态表 /
+    /// 非空笔记 ID 表）、同 scope 候选取数与 FTS / 语义搜索；共享后收敛为
+    /// 「每类数据一批一次」。完全相同的规则只求值一次，首现计数的 `now` 快照
+    /// 被复用，避免同批内时间窗 predicate 因求值时刻不同产生临界差异。
+    /// 缓存生命周期 = 本次数组调用，不做跨调用缓存。
+    /// 单条失败记 0（如语义索引缺 API key），与旧版逐条 `try?` 的兜底语义对等，
+    /// 其余规则继续。用 Equatable 线性查重而非字典键：刻意不给 Scope / Rule 补
+    /// Hashable，用户集合数量级（两位数内）下比较开销可忽略。
+    func countRepos(matching rules: [SmartCollectionRule]) async -> [Int] {
+        let batch = SmartCollectionCountBatch()
+        var counts = Array(repeating: 0, count: rules.count)
+        var evaluated: [(rule: SmartCollectionRule, count: Int)] = []
+        for (index, rule) in rules.enumerated() {
+            if let hit = evaluated.first(where: { $0.rule == rule }) {
+                counts[index] = hit.count
+                continue
+            }
+            let count = (try? await countRepos(matching: rule, sharing: batch)) ?? 0
+            evaluated.append((rule: rule, count: count))
+            counts[index] = count
+        }
+        return counts
+    }
+
+    /// 共享取数缓存的计数实现；单规则调用传新建缓存，批量调用传同一实例。
+    private func countRepos(
+        matching rule: SmartCollectionRule,
+        sharing batch: SmartCollectionCountBatch
+    ) async throws -> Int {
+        let (repos, semanticHitMap) = try await fetchRepos(matching: rule, sharing: batch)
         let context = try await buildSmartCollectionFilterContext(
             for: repos,
             rule: rule,
-            semanticHitMap: semanticHitMap
+            semanticHitMap: semanticHitMap,
+            sharing: batch
         )
-        return SmartCollectionRuleFilter.apply(repos: repos, rule: rule, context: context).count
+        // 规则求值是逐 repo 的纯 CPU 循环（topics JSON 解码 + ISO8601 日期解析），
+        // 大库时留在 MainActor 会卡住侧栏 / 贡献草坪；Sendable 快照交给并发执行器。
+        return await Self.evaluateRuleCountOnConcurrentExecutor(
+            repos: repos,
+            rule: rule,
+            context: context
+        )
     }
 
-    func buildSmartCollectionFilterContext(
+    /// 一次批量计数内的共享取数缓存（生命周期 = 单次数组版 `countRepos` 调用）。
+    ///
+    /// 三层共享，消除总览页逐规则重复取数：
+    /// - 规则无关查询：状态表 / 非空笔记 ID 表，一批只取一次；
+    /// - scope 候选与 FTS 命中：候选由 scope 决定、FTS 由 query 决定（全局搜索
+    ///   不带 scope），各自去重共享；
+    /// - 取数键 (scope, query, searchMode)：候选过滤结果与 health / OpenSSF /
+    ///   release 上下文，同键规则只取一次。
+    @MainActor
+    private final class SmartCollectionCountBatch {
+        /// 取数键：候选过滤与上下文部件完全由这三个字段决定。
+        private struct FetchKey: Equatable {
+            let scope: SmartCollectionRule.Scope
+            let query: String?
+            let searchMode: SmartSearchMode
+        }
+
+        /// 同一取数键的共享结果；health 等上下文部件按需填充。
+        private final class FetchRecord {
+            let repos: [Repo]
+            let semanticHitMap: [Int64: SemanticSearchHit]
+            var healthSnapshots: [Int64: RepoHealthSnapshot]?
+            var openSSFScores: [Int64: Double]?
+            var latestReleasePublishedAt: [Int64: String]?
+
+            init(repos: [Repo], semanticHitMap: [Int64: SemanticSearchHit]) {
+                self.repos = repos
+                self.semanticHitMap = semanticHitMap
+            }
+        }
+
+        private var records: [(key: FetchKey, record: FetchRecord)] = []
+        private var bases: [(scope: SmartCollectionRule.Scope, repos: [Repo])] = []
+        private var ftsCache: [(query: String, hits: [Repo])] = []
+        private var statusMapCache: [Int64: RepoStatus]?
+        private var noteIDsCache: Set<Int64>?
+
+        private func key(for rule: SmartCollectionRule) -> FetchKey {
+            FetchKey(
+                scope: rule.scope,
+                query: rule.query?.trimmingCharacters(in: .whitespacesAndNewlines),
+                searchMode: rule.searchMode
+            )
+        }
+
+        /// 已缓存的取数键结果；未命中返回 nil（调用方取数后 store）。
+        func fetchResult(
+            for rule: SmartCollectionRule
+        ) -> (repos: [Repo], semanticHitMap: [Int64: SemanticSearchHit])? {
+            guard let record = records.first(where: { $0.key == key(for: rule) })?.record else { return nil }
+            return (repos: record.repos, semanticHitMap: record.semanticHitMap)
+        }
+
+        func storeResult(
+            _ result: (repos: [Repo], semanticHitMap: [Int64: SemanticSearchHit]),
+            for rule: SmartCollectionRule
+        ) {
+            let fetchKey = key(for: rule)
+            guard !records.contains(where: { $0.key == fetchKey }) else { return }
+            records.append(
+                (key: fetchKey, record: FetchRecord(repos: result.repos, semanticHitMap: result.semanticHitMap))
+            )
+        }
+
+        /// 按 rule 找共享 record；计数路径总是先 fetchRepos 再取部件，理论上必存在，
+        /// 未命中时取数但不缓存属于防御分支。
+        private func record(for rule: SmartCollectionRule) -> FetchRecord? {
+            records.first(where: { $0.key == key(for: rule) })?.record
+        }
+
+        // MARK: 上下文部件（按取数键缓存，首个需要的规则取数，其余复用）
+
+        func healthSnapshots(
+            for rule: SmartCollectionRule,
+            orFetch fetch: @MainActor () async throws -> [Int64: RepoHealthSnapshot]
+        ) async throws -> [Int64: RepoHealthSnapshot] {
+            if let cached = record(for: rule)?.healthSnapshots { return cached }
+            let value = try await fetch()
+            record(for: rule)?.healthSnapshots = value
+            return value
+        }
+
+        func openSSFScores(
+            for rule: SmartCollectionRule,
+            orFetch fetch: @MainActor () async throws -> [Int64: Double]
+        ) async throws -> [Int64: Double] {
+            if let cached = record(for: rule)?.openSSFScores { return cached }
+            let value = try await fetch()
+            record(for: rule)?.openSSFScores = value
+            return value
+        }
+
+        func latestReleasePublishedAt(
+            for rule: SmartCollectionRule,
+            orFetch fetch: @MainActor () async throws -> [Int64: String]
+        ) async throws -> [Int64: String] {
+            if let cached = record(for: rule)?.latestReleasePublishedAt { return cached }
+            let value = try await fetch()
+            record(for: rule)?.latestReleasePublishedAt = value
+            return value
+        }
+
+        // MARK: scope 候选与 FTS 命中
+
+        func baseRepos(for scope: SmartCollectionRule.Scope) -> [Repo]? {
+            bases.first(where: { $0.scope == scope })?.repos
+        }
+
+        func storeBaseRepos(_ repos: [Repo], for scope: SmartCollectionRule.Scope) {
+            guard !bases.contains(where: { $0.scope == scope }) else { return }
+            bases.append((scope: scope, repos: repos))
+        }
+
+        func ftsHits(for query: String) -> [Repo]? {
+            ftsCache.first(where: { $0.query == query })?.hits
+        }
+
+        func storeFTSHits(_ hits: [Repo], for query: String) {
+            guard !ftsCache.contains(where: { $0.query == query }) else { return }
+            ftsCache.append((query: query, hits: hits))
+        }
+
+        // MARK: 规则无关查询（一批一次）
+
+        func statusMap(
+            orFetch fetch: @MainActor () async throws -> [Int64: RepoStatus]
+        ) async throws -> [Int64: RepoStatus] {
+            if let statusMapCache { return statusMapCache }
+            let value = try await fetch()
+            statusMapCache = value
+            return value
+        }
+
+        func repoIdsWithNonEmptyNotes(
+            orFetch fetch: @MainActor () async throws -> Set<Int64>
+        ) async throws -> Set<Int64> {
+            if let noteIDsCache { return noteIDsCache }
+            let value = try await fetch()
+            noteIDsCache = value
+            return value
+        }
+    }
+
+    /// 并发执行器上的纯 CPU 规则求值；输入输出均为 Sendable 值，不触碰任何 actor 状态。
+    @concurrent
+    private nonisolated static func evaluateRuleCountOnConcurrentExecutor(
+        repos: [Repo],
+        rule: SmartCollectionRule,
+        context: SmartCollectionRuleFilterContext
+    ) async -> Int {
+        SmartCollectionRuleFilter.apply(repos: repos, rule: rule, context: context).count
+    }
+
+    private func buildSmartCollectionFilterContext(
         for repos: [Repo],
         rule: SmartCollectionRule? = nil,
-        semanticHitMap: [Int64: SemanticSearchHit] = [:]
+        semanticHitMap: [Int64: SemanticSearchHit] = [:],
+        sharing batch: SmartCollectionCountBatch? = nil
     ) async throws -> SmartCollectionRuleFilterContext {
-        async let statusMap = repoNoteRepository.fetchAllStatusMap()
-        async let noteIDs = repoNoteRepository.fetchRepoIdsWithNonEmptyContent()
+        let statusMap: [Int64: RepoStatus]
+        let noteIDs: Set<Int64>
+        if let batch {
+            // 批量计数：状态表 / 非空笔记 ID 表与规则无关，一批只取一次。
+            statusMap = try await batch.statusMap(orFetch: { [repoNoteRepository] in
+                try await repoNoteRepository.fetchAllStatusMap()
+            })
+            noteIDs = try await batch.repoIdsWithNonEmptyNotes(orFetch: { [repoNoteRepository] in
+                try await repoNoteRepository.fetchRepoIdsWithNonEmptyContent()
+            })
+        } else {
+            // 列表加载路径保持两查并行。
+            async let statusMapQuery = repoNoteRepository.fetchAllStatusMap()
+            async let noteIDsQuery = repoNoteRepository.fetchRepoIdsWithNonEmptyContent()
+            statusMap = try await statusMapQuery
+            noteIDs = try await noteIDsQuery
+        }
         let repoIds = repos.map(\.id)
 
         let shouldLoadHealth = rule == nil || rule?.needsHealthSnapshots == true
         let health: [Int64: RepoHealthSnapshot]
-        if let repoHealthRepository, !repos.isEmpty, shouldLoadHealth {
-            health = try await repoHealthRepository.snapshots(for: repoIds)
+        if let rule, rule.needsHealthSnapshots, let batch {
+            // 批量计数：同取数键规则共享一份 health 快照，首个需要的规则取数。
+            health = try await batch.healthSnapshots(for: rule, orFetch: { [repoHealthRepository, repoIds] in
+                guard let repoHealthRepository, !repoIds.isEmpty else { return [:] }
+                return try await repoHealthRepository.snapshots(for: repoIds)
+            })
+        } else if shouldLoadHealth {
+            if let repoHealthRepository, !repos.isEmpty {
+                health = try await repoHealthRepository.snapshots(for: repoIds)
+            } else {
+                health = [:]
+            }
         } else {
             health = [:]
         }
 
         let openSSFScores: [Int64: Double]
-        if rule?.needsOpenSSFContext == true, let openSSFScoreRepository, !repoIds.isEmpty {
+        if let rule, rule.needsOpenSSFContext, let batch {
+            openSSFScores = try await batch.openSSFScores(for: rule, orFetch: { [openSSFScoreRepository, repoIds] in
+                guard let openSSFScoreRepository, !repoIds.isEmpty else { return [:] }
+                let records = try await openSSFScoreRepository.records(for: repoIds)
+                return records.compactMapValues { record in
+                    guard record.fetchStatus == .success, let score = record.aggregateScore else { return nil }
+                    return score
+                }
+            })
+        } else if rule?.needsOpenSSFContext == true, let openSSFScoreRepository, !repoIds.isEmpty {
             let records = try await openSSFScoreRepository.records(for: repoIds)
             openSSFScores = records.compactMapValues { record in
                 guard record.fetchStatus == .success, let score = record.aggregateScore else { return nil }
@@ -2218,17 +2473,25 @@ final class HomeViewModel {
         }
 
         let latestReleasePublishedAt: [Int64: String]
-        if rule?.needsReleaseContext == true, let releaseRepository, !repoIds.isEmpty {
+        if let rule, rule.needsReleaseContext, let batch {
+            latestReleasePublishedAt = try await batch.latestReleasePublishedAt(
+                for: rule,
+                orFetch: { [releaseRepository, repoIds] in
+                    guard let releaseRepository, !repoIds.isEmpty else { return [:] }
+                    return try await releaseRepository.latestPublishedAtByRepoIds(repoIds)
+                }
+            )
+        } else if rule?.needsReleaseContext == true, let releaseRepository, !repoIds.isEmpty {
             latestReleasePublishedAt = try await releaseRepository.latestPublishedAtByRepoIds(repoIds)
         } else {
             latestReleasePublishedAt = [:]
         }
 
         return SmartCollectionRuleFilterContext(
-            statusMap: try await statusMap,
+            statusMap: statusMap,
             repoTagsMap: repoTagsMap,
             healthSnapshots: health,
-            repoIdsWithNotes: try await noteIDs,
+            repoIdsWithNotes: noteIDs,
             openSSFScores: openSSFScores,
             latestReleasePublishedAt: latestReleasePublishedAt,
             semanticHitMap: semanticHitMap,
@@ -2321,9 +2584,9 @@ final class HomeViewModel {
         return try await githubStarListRepository.repoCountsByList()
     }
 
-    private func fetchGitHubStarListUngroupedCount() async throws -> Int {
+    private func fetchGitHubStarListUngroupedCount(accessibleOnly: Bool = false) async throws -> Int {
         guard let githubStarListRepository else { return 0 }
-        return try await githubStarListRepository.ungroupedRepoCount()
+        return try await githubStarListRepository.ungroupedRepoCount(accessibleOnly: accessibleOnly)
     }
 
     private func fetchGitHubStarListAssignments() async throws -> [Int64: [GitHubStarList]] {
@@ -2383,6 +2646,8 @@ final class HomeViewModel {
         // Wiki 状态目前来自磁盘 JSON 缓存，不在 SQLite repos 查询里。启用该筛选时先走
         // 内存路径，保证“有/无 Wiki”语义正确；后续若落库索引再恢复分页下推。
         guard effectiveGlobalFilterState.wikiAvailabilityFilter == .unknown else { return nil }
+        // 「我的项目」的搜索词能下推 SQL，首屏、追加与全选都必须使用同一查询。
+        guard !isSearching || selection == .myProjects else { return nil }
 
         switch selection {
         case .allStars, .allLanguages:
@@ -2496,7 +2761,8 @@ final class HomeViewModel {
 
     /// 读取时也推进 LRU；expired 快照仍可用于 SWR 首帧，但 `hasCachedItems` 不会阻止后台刷新。
     private func databaseSnapshotForCurrentQuery() -> DatabasePageSnapshot? {
-        guard let key = makeDatabaseSnapshotKey(), let snapshot = databaseSnapshots[key] else {
+        guard let key = makeDatabaseSnapshotKey(), let snapshot = databaseSnapshots[key],
+              !snapshot.hasMore || snapshot.items.count >= pageWindows[listQuery] else {
             return nil
         }
         databaseSnapshotLRU.removeAll { $0 == key }
@@ -2535,13 +2801,17 @@ final class HomeViewModel {
     /// 同步发布已准备好的首屏值，确保 selection 的下一帧不会先渲染上一分类。
     private func publishDatabaseSnapshot(_ snapshot: DatabasePageSnapshot) {
         isDatabasePagingActive = true
+        publishedListQuery = listQuery
+        appendFailed = false
         let idsIdentical = snapshot.items.count == items.count &&
             zip(snapshot.items, items).allSatisfy { $0.id == $1.id }
         rawItems = snapshot.items
         filteredSorted = snapshot.items
         visibleRepoTotalCount = snapshot.total
         items = snapshot.items
-        currentPage = 1
+        databasePageIDs = Set(snapshot.items.map(\.id))
+        databasePageOffset = snapshot.items.count
+        currentPage = max(1, (databasePageOffset + Self.pageSize - 1) / Self.pageSize)
         hasMore = snapshot.hasMore
         statusMap = snapshot.statusMap
         libraryStateMap = snapshot.libraryStateMap
@@ -2596,7 +2866,7 @@ final class HomeViewModel {
     /// 数据库分页模式下不再持有 `filteredSorted` 全集，所以全选需要单独查轻量投影；
     /// 旧路径仍从 `filteredSorted` 构造，保持智能集合/语义搜索行为不变。
     func selectionSnapshotsForCurrentQuery() async -> [SelectionSnapshot] {
-        guard let scope = currentRepoListScopeForDatabasePaging(), !isSearching else {
+        guard let scope = currentRepoListScopeForDatabasePaging() else {
             return filteredSorted.map {
                 SelectionSnapshot(ghRepoId: $0.id, owner: $0.owner, name: $0.name)
             }
@@ -2609,37 +2879,61 @@ final class HomeViewModel {
         )) ?? []
     }
 
-    private func fetchRepos(matching rule: SmartCollectionRule) async throws -> (repos: [Repo], semanticHitMap: [Int64: SemanticSearchHit]) {
+    private func fetchRepos(
+        matching rule: SmartCollectionRule,
+        sharing batch: SmartCollectionCountBatch? = nil
+    ) async throws -> (repos: [Repo], semanticHitMap: [Int64: SemanticSearchHit]) {
+        if let cached = batch?.fetchResult(for: rule) { return cached }
+
         let base: [Repo]
-        switch rule.scope {
-        case .allStars:
-            base = try await repository.fetchAllStarred()
-        case .untagged:
-            base = try await repository.fetchUntagged()
-        case .language(let language):
-            base = try await repository.fetchByLanguage(language)
-        case .tag(let tagID):
-            base = try await repoTagRepository.fetchRepos(forTag: tagID)
+        if let cachedBase = batch?.baseRepos(for: rule.scope) {
+            base = cachedBase
+        } else {
+            switch rule.scope {
+            case .allStars:
+                base = try await repository.fetchAllStarred()
+            case .untagged:
+                base = try await repository.fetchUntagged()
+            case .language(let language):
+                base = try await repository.fetchByLanguage(language)
+            case .tag(let tagID):
+                base = try await repoTagRepository.fetchRepos(forTag: tagID)
+            }
+            batch?.storeBaseRepos(base, for: rule.scope)
         }
 
         guard let query = rule.query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
-            return (base, [:])
+            let result = (repos: base, semanticHitMap: [:] as [Int64: SemanticSearchHit])
+            batch?.storeResult(result, for: rule)
+            return result
         }
 
         if rule.searchMode == .semantic {
             guard let semanticSearchService else {
                 throw SemanticSearchError.missingAPIKey
             }
-            let ftsHitIDs = Set((try await repository.searchFTS(query: query)).map(\.id))
+            let ftsHitIDs = Set(try await ftsHits(for: query, sharing: batch).map(\.id))
             let hits = try await semanticSearchService.search(query: query, candidates: base, ftsHitIDs: ftsHitIDs)
-            return (
+            let result = (
                 repos: hits.map(\.repo),
                 semanticHitMap: Dictionary(uniqueKeysWithValues: hits.map { ($0.repo.id, $0) })
             )
+            batch?.storeResult(result, for: rule)
+            return result
         } else {
-            let hitIDs = Set((try await repository.searchFTS(query: query)).map(\.id))
-            return (base.filter { hitIDs.contains($0.id) }, [:])
+            let hitIDs = Set(try await ftsHits(for: query, sharing: batch).map(\.id))
+            let result = (repos: base.filter { hitIDs.contains($0.id) }, semanticHitMap: [:] as [Int64: SemanticSearchHit])
+            batch?.storeResult(result, for: rule)
+            return result
         }
+    }
+
+    /// FTS 命中按 query 缓存；`sharing` 为 nil 时现场查询（单规则原行为）。
+    private func ftsHits(for query: String, sharing batch: SmartCollectionCountBatch?) async throws -> [Repo] {
+        if let cached = batch?.ftsHits(for: query) { return cached }
+        let hits = try await repository.searchFTS(query: query)
+        batch?.storeFTSHits(hits, for: query)
+        return hits
     }
 
     private func currentSemanticIndexScopeForSearch() -> SemanticIndexScope {
@@ -2811,8 +3105,8 @@ final class HomeViewModel {
         }
         // 项目关键字搜索必须留在 `.myProjects` 数据库 scope 内，不能落到全局 Stars FTS。
         // 其它分类继续沿用现有 FTS / 语义搜索路径。
-        if let scope = databaseScope, (!isSearching || selection == .myProjects) {
-            let reason: DatabasePageReloadReason = (forceRefresh && isDatabasePagingActive)
+        if let scope = databaseScope {
+            let reason: DatabasePageReloadReason = (isDatabasePagingActive && publishedListQuery == listQuery && (forceRefresh || items.count > Self.pageSize))
                 ? .refreshPreservingPage
                 : .reset
             await reloadDatabasePagedItems(
@@ -3071,12 +3365,7 @@ final class HomeViewModel {
                 // statusMap），则**只更新底层 rawItems / statusMap 引用，不调用 applyView**。
                 //
                 // 为什么这样做：
-                // - applyView 会无条件 `itemsRevision += 1`，这会触发：
-                //   ① `RepoListView.contentAnimationID` 变化 → 外层 `.transition` 重跑 0.22s 动画
-                //   ② 旧实现的 `List.id(itemsRevision)` → 完整重建 1800+ 行 View tree（~100ms）
-                //   ③ 每行 `listRowReveal` 重新走 0.22s stagger 入场动画
-                // - 用户感受：缓存命中分类后 ~140ms 看到数据，然后 ~735ms（bg fetch 完成）又跑一遍同样
-                //   的动画，叠加感受 ~1s 卡顿，但其实数据没变。
+                // - 保留快照和 revision 能让内存分页列表维持身份，避免相同结果重建列表或重读行徽标。
                 //
                 // 比较策略（fail-fast）：先比 ID 序列长度，再 zip 比每个 ID。statusMap 字典等值用 ==。
                 // 这两步对 1800+ 条数据测下来 < 5ms，远低于一次 applyView + UI 重建的代价。
@@ -3192,13 +3481,6 @@ final class HomeViewModel {
             isRefreshing = true
         }
 
-        let wasDeepScrolledToEnd = reason == .refreshPreservingPage &&
-            !hasMore && items.count > Self.pageSize
-
-        if reason != .refreshPreservingPage {
-            shouldRecoverPaginationAfterRefresh = false
-        }
-
         if reason == .reset {
             currentPage = 1
         }
@@ -3210,20 +3492,21 @@ final class HomeViewModel {
         if isAppend {
             requestedLimit = Self.pageSize
             queryLimit = Self.pageSize + 1
-            queryOffset = items.count
+            queryOffset = databasePageOffset
         } else {
             switch reason {
             case .refreshPreservingPage:
-                requestedLimit = max(Self.pageSize, items.count)
+                requestedLimit = max(pageWindows[listQuery], items.count)
             case .jump(let targetCount):
-                requestedLimit = max(Self.pageSize, targetCount)
+                requestedLimit = max(pageWindows[listQuery], targetCount)
             case .reset, .append:
-                requestedLimit = Self.pageSize
+                requestedLimit = pageWindows[listQuery]
             }
             queryLimit = requestedLimit + 1
             queryOffset = 0
         }
         let filters = currentRepoListFiltersForDatabasePaging()
+        let requestedListQuery = listQuery
 
         if items.isEmpty {
             isLoading = true
@@ -3231,14 +3514,10 @@ final class HomeViewModel {
             isRefreshing = true
         }
         loadError = nil
+        appendFailed = false
 
         let task = Task { [weak self] in
             guard let self else { return }
-            defer {
-                if isAppend {
-                    self.isDatabasePageAppendInFlight = false
-                }
-            }
             let result: Result<(
                 [Repo],
                 [Int64: RepoStatus],
@@ -3318,14 +3597,11 @@ final class HomeViewModel {
             }
 
             guard !Task.isCancelled,
-                  self.reloadCoordinator.isCurrent(generation: generation, identity: identity)
+                  self.reloadCoordinator.isCurrent(generation: generation, identity: identity),
+                  self.listQuery == requestedListQuery
             else { return }
             self.isLoading = false
             self.isRefreshing = false
-            if self.isGitHubStarListSwitchLoading {
-                self.isGitHubStarListSwitchLoading = false
-            }
-
             switch result {
             case .success(let (
                 rowsWithSentinel,
@@ -3345,7 +3621,11 @@ final class HomeViewModel {
                             self.visibleRepoTotalCount = queryTotalCount
                             return
                         }
-                        self.items.append(contentsOf: pageRows)
+                        // OFFSET 按实际扫描的位置推进，避免同步插入导致重复行和重复 ID。
+                        let newRows = pageRows.filter { self.databasePageIDs.insert($0.id).inserted }
+                        self.databasePageOffset += pageRows.count
+                        self.items.append(contentsOf: newRows)
+                        self.pageWindows.remember(queryOffset + requestedLimit, for: requestedListQuery)
                         self.rawItems = self.items
                         self.filteredSorted = self.items
                         self.visibleRepoTotalCount = queryTotalCount
@@ -3363,8 +3643,11 @@ final class HomeViewModel {
                         self.filteredSorted = visibleRows
                         self.visibleRepoTotalCount = queryTotalCount
                         self.items = visibleRows
+                        self.databasePageOffset = visibleRows.count
+                        self.databasePageIDs = Set(visibleRows.map(\.id))
+                        self.publishedListQuery = requestedListQuery
+                        if case .jump = reason { self.pageWindows.remember(requestedLimit, for: requestedListQuery) }
                         self.hasMore = nextHasMore
-                        self.shouldRecoverPaginationAfterRefresh = wasDeepScrolledToEnd && nextHasMore
                         self.currentPage = max(1, Int(ceil(Double(visibleRows.count) / Double(Self.pageSize))))
                         if !idsIdentical {
                             self.itemsRevision &+= 1
@@ -3387,6 +3670,7 @@ final class HomeViewModel {
                     self.listCache.removeValue(forKey: identity.selection)
 
                     if let id = self.selectedRepoID,
+                       self.temporaryPinnedRepo?.id != id,
                        !self.filteredSorted.contains(where: { $0.id == id }) {
                         self.selectedRepoID = nil
                     }
@@ -3399,6 +3683,7 @@ final class HomeViewModel {
                     impact: self.items.isEmpty ? .blocked : .none, summary: .databaseUnavailable
                 )
                 self.loadError = friendly.message
+                self.appendFailed = isAppend
                 if self.items.isEmpty {
                     self.rawItems = []
                     self.filteredSorted = []
@@ -3682,7 +3967,10 @@ final class HomeViewModel {
         resetPage: Bool = true,
         preservingSidebarLanguageCounts: Bool = false
     ) {
-        let wasDeepScrolledToEnd = !resetPage && !hasMore && items.count > Self.pageSize
+        let nextQuery = listQuery
+        let queryChanged = publishedListQuery != nextQuery
+        publishedListQuery = nextQuery
+        appendFailed = false
         let newFilteredSorted = computeFilteredSorted()
         visibleRepoTotalCount = newFilteredSorted.count
 
@@ -3690,7 +3978,10 @@ final class HomeViewModel {
         let filteredIdentical = newFilteredSorted.count == filteredSorted.count &&
                                 zip(newFilteredSorted, filteredSorted).allSatisfy { $0.id == $1.id }
 
-        if filteredIdentical {
+        if filteredIdentical && !queryChanged {
+            // 同序仓库的字段也可能被同步更新。
+            filteredSorted = newFilteredSorted
+            sliceToCurrentPage(reason: .recompute)
             // selection 清理仍要做：即使数据未变，selectedRepoID 可能已不在过滤集合内
             if let id = selectedRepoID, !newFilteredSorted.contains(where: { $0.id == id }) {
                 selectedRepoID = nil
@@ -3708,8 +3999,8 @@ final class HomeViewModel {
 
         filteredSorted = newFilteredSorted
 
-        if resetPage {
-            currentPage = 1
+        if resetPage && queryChanged {
+            currentPage = max(1, pageWindows[nextQuery] / Self.pageSize)
         } else {
             // preserveScrollPosition：但要保证 currentPage 不超出新的最大页
             // 例：用户停在 page 5（100 行），unstar 后 filteredSorted 变 80 条 → 最大 page 4
@@ -3718,7 +4009,6 @@ final class HomeViewModel {
         }
 
         sliceToCurrentPage(reason: .recompute)
-        shouldRecoverPaginationAfterRefresh = wasDeepScrolledToEnd && hasMore
 
         // selection 清理始终要做：即便 items 没换，statusFilter / hideArchived 改了也可能让选中行隐身
         if let id = selectedRepoID, !filteredSorted.contains(where: { $0.id == id }) {
@@ -4050,6 +4340,8 @@ final class HomeViewModel {
         if !itemsIdentical {
             items = newItems
             itemsRevision += 1
+        } else if newItems != items {
+            items = newItems
         }
         hasMore = filteredSorted.count > items.count
     }
@@ -4058,16 +4350,18 @@ final class HomeViewModel {
     /// DB 分页路径会异步加载下一页；内存分页路径只做本地切片增长。
     /// 内存分页只复制下一页固定数量，完整滚动时不会反复重建累计前缀。
     func loadMoreIfNeeded() {
-        guard hasMore else { return }
+        guard hasMore, publishedListQuery == listQuery else { return }
         guard !isLoading, !isRefreshing else { return }
-        if let scope = currentRepoListScopeForDatabasePaging(), isDatabasePagingActive, !isSearching {
+        if let scope = currentRepoListScopeForDatabasePaging(), isDatabasePagingActive {
             guard !isDatabasePageAppendInFlight else { return }
-            isDatabasePageAppendInFlight = true
             let identity = makeReloadIdentity(forceRefresh: false, pageIntent: .append)
             let actionGeneration = reloadCoordinator.beginAction()
+            databaseAppendGeneration = actionGeneration
             let task = Task { [weak self] in
                 guard let self else { return }
-                defer { self.isDatabasePageAppendInFlight = false }
+                defer {
+                    if self.databaseAppendGeneration == actionGeneration { self.databaseAppendGeneration = nil }
+                }
                 guard self.reloadCoordinator.isCurrent(generation: actionGeneration) else { return }
                 let generation = self.reloadCoordinator.beginQuery(identity: identity)
                 defer {
@@ -4083,18 +4377,9 @@ final class HomeViewModel {
             reloadCoordinator.installActionTask(task, generation: actionGeneration)
         } else {
             currentPage += 1
+            pageWindows.remember(currentPage * Self.pageSize, for: listQuery)
             sliceToCurrentPage(reason: .append)
         }
-    }
-
-    /// 只消费一次“刷新后恢复深滚动”的加载意图。
-    ///
-    /// `RepoListView` 仍监听 `hasMore` 的 false→true 边沿，但是否真的追加由 ViewModel 的
-    /// 刷新上下文决定。这样既保留同步期间滚到底后的恢复能力，也消除首次首页的自动第二页。
-    func recoverPaginationAfterRefreshIfNeeded() {
-        guard shouldRecoverPaginationAfterRefresh else { return }
-        shouldRecoverPaginationAfterRefresh = false
-        loadMoreIfNeeded()
     }
 
     /// 为 Search Center / Companion 等外部入口准备目标 repo 对应的中栏行。
@@ -4107,8 +4392,7 @@ final class HomeViewModel {
         guard !items.contains(where: { $0.id == repoId }) else { return }
 
         guard let scope = currentRepoListScopeForDatabasePaging(),
-              isDatabasePagingActive,
-              !isSearching
+              isDatabasePagingActive
         else {
             ensureRepoVisible(repoId: repoId)
             return
@@ -4135,8 +4419,17 @@ final class HomeViewModel {
     /// 发出一次独立于 selection 值的滚动请求。
     /// 相同 repo 被连续打开时也必须递增，否则中栏不会再次定位。
     func requestSelectedRepoScroll() {
-        guard selectedRepoID != nil else { return }
+        guard let selectedRepoID else { return }
+        requestedRepoListScrollID = selectedRepoID
         repoListScrollRequestRevision &+= 1
+    }
+
+    /// 由列表挂载后消费，回切时不会把已经处理过的外部导航重新滚一遍。
+    func consumeSelectedRepoScroll(revision: UInt64) -> Int64? {
+        guard revision == repoListScrollRequestRevision, revision != consumedRepoListScrollRequestRevision else { return nil }
+        consumedRepoListScrollRequestRevision = revision
+        guard requestedRepoListScrollID == selectedRepoID else { return nil }
+        return requestedRepoListScrollID
     }
 
     /// 把目标 repo 临时置顶到 Manage 列表顶部（外部定位入口用）。
@@ -4167,6 +4460,7 @@ final class HomeViewModel {
         let pageNeeded = (index / Self.pageSize) + 1
         if pageNeeded > currentPage {
             currentPage = pageNeeded
+            pageWindows.remember(currentPage * Self.pageSize, for: listQuery)
             sliceToCurrentPage(reason: .jump)
         }
     }
@@ -4180,6 +4474,11 @@ final class HomeViewModel {
     /// - Health 缺失时保守降级：不会把 repo 算进 High Value，但 archived / 元数据缺失
     ///   仍能进入 Needs Review。
     /// - 日期窗口使用固定天数，后续如需用户可调再提升到设置项。
+    ///
+    /// `nonisolated`：纯函数谓词，除主线程视图外，也被智能集合计数的
+    /// `@concurrent` 求值（`SmartCollectionSystemCountsLoader.counts`）在并发执行器调用；
+    /// 只访问 Sendable 值字段与每次调用都返回新实例的 `ISO8601DateFormatter.shared`。
+    nonisolated
     static func matchesSmartCollection(
         repo: Repo,
         health: RepoHealthSnapshot?,

@@ -16,6 +16,7 @@ Fork 身份与次数另用 dong4j 确认的定制素材，来源与绘制约束�
 - `BusinessEmbedding`：`icons/axis-3d.svg`
 - `BusinessRecommendations`：`icons/scan-search.svg`
 - `BusinessInsightsOverview`：`icons/chart-no-axes-column.svg`
+- `BusinessKnowledgeProfile`：`icons/user-round.svg`
 - 上述清单均不在固定提交的 Feather 衍生图标列表内，适用 ISC；随 App 保留完整声明于 `Starcat/Resources/Licenses/Lucide.txt`，并在 About 开源致谢登记。
 
 SVG 保留上游路径、24×24 设计网格与圆角描边，默认线宽 2px；`BusinessInsightsOverview` 的三条独立直线视觉偏轻，单独加粗至 3px，与相邻主导航图标做光学匹配。Asset Catalog 将其作为单色矢量模板编译，不把 24px 设计网格当作显示尺寸。
@@ -31,6 +32,7 @@ SVG 保留上游路径、24×24 设计网格与圆角描边，默认线宽 2px�
 | 许可证 | Lucide `scale` | 不再用空间坐标或认证徽章；详情、筛选、洞察导航和分布区块同源 |
 | Embedding | Lucide `axis-3d` | 用坐标维度区分 MCP 连线；模型能力、本地模型分类与用量统计同源 |
 | 相似仓库推荐 | Lucide `scan-search` | 用匹配检索区分 MCP；详情入口、推荐弹层与推荐服务设置同源 |
+| 知识画像 | Lucide `user-round` | 单人轮廓表达知识画像，沿用洞察侧栏图标规格 |
 | CodeFlow | SF `flowchart` | 用流程节点区分 MCP；外链菜单、主推入口与面板标题同源 |
 | Fork 身份 / 派生来源 | 定制 Y 形三节点 | 卡片标题、来源说明与隐藏 Fork 筛选一致，不与数量共用 |
 | 被 Fork 次数 | 定制双箭头节点 | 卡片、详情、搜索与活动统计一致，保留既有语义色 |
@@ -44,6 +46,7 @@ SVG 保留上游路径、24×24 设计网格与圆角描边，默认线宽 2px�
 | 提示词 / RAG 检索 | SF `text.quote` / `magnifyingglass` | 保留；与推理及 AI 索引区分 |
 | README / 笔记 / AI 摘要 / 仓库元数据 | SF `doc.richtext` / `note.text` / `doc.text` / `list.bullet.rectangle` | RAG 引用、命中列表、分片编辑器与详情内容语义同源；摘要不再使用翻译气泡，元数据不再冒充标签 |
 | 代码上下文 | SF `chevron.left.forwardslash.chevron.right` | 设置、RAG 引用和 XML 编辑窗口同源，不再混用大脑、包裹 |
+| 活动 Gist | Lucide `code` | 侧栏复用代码上下文的尖括号线框，表达代码片段；与同组活动分类同一套资产 |
 | 仓库健康 / OpenSSF | SF gauge / checkmark shield | 详情、列表与后台任务一致；我的洞察及仓库洞察健康度复用仪表盘，OpenSSF 状态图形保留 |
 | AI 标签 / 仓库分组 | SF tag / folder | 工作区标题和后台任务同源；状态用的暂停、失败、上传等图标保留 |
 | Agent 周报 / 分析 / 替代项目 / General / Research | SF newspaper / document search / branch / terminal / books | 保留；Agent 定义集中引用，rail 与执行区继续读取定义 |

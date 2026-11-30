@@ -6,12 +6,14 @@
 //
 
 import Testing
+import CoreGraphics
 @testable import Starcat
 
 @Suite("ListPaginationPolicy")
 struct ListPaginationPolicyTests {
     @Test("剩余 10 行时开始预取")
     func prefetchesWithTenRowsRemaining() {
+        #expect(ListPaginationPolicy.repoCardPageSize == 20)
         #expect(ListPaginationPolicy.shouldPrefetch(
             appearingIndex: 29,
             itemCount: 40,
@@ -22,6 +24,117 @@ struct ListPaginationPolicyTests {
             itemCount: 40,
             hasMore: true
         ))
+    }
+
+    @Test("可滚动的首批停在顶部时不追加，筛选补页保留预算")
+    func prefetchRequiresScrollOrAFullUnscrollableWindow() {
+        #expect(!ListPaginationPolicy.canPrefetchFromViewport(
+            offsetFromTop: 0, documentHeight: 1_400, viewportHeight: 1_000, visibleItemCount: 20
+        ))
+        #expect(ListPaginationPolicy.canPrefetchFromViewport(
+            offsetFromTop: 20, documentHeight: 1_400, viewportHeight: 1_000, visibleItemCount: 20
+        ))
+        #expect(ListPaginationPolicy.canPrefetchFromViewport(
+            offsetFromTop: 0, documentHeight: 1_400, viewportHeight: 1_500, visibleItemCount: 20
+        ))
+        #expect(!ListPaginationPolicy.canPrefetchFromViewport(
+            offsetFromTop: 0, documentHeight: 280, viewportHeight: 1_000, visibleItemCount: 3
+        ))
+    }
+
+    @Test("同一页的尾行只追加一次，追加后按新尾部判断")
+    @MainActor
+    func claimsOneRequestPerPage() {
+        let gate = RepoCardPaginationGate()
+        let first = RepoCardPaginationPage(identity: "query", visibleItemCount: 20, loadedItemCount: 20, hasMore: true)
+        let second = RepoCardPaginationPage(identity: "query", visibleItemCount: 40, loadedItemCount: 40, hasMore: true)
+        gate.update(first, isLoading: false)
+        #expect(!gate.claim(first, appearingIndex: 8))
+        #expect(gate.claim(first, appearingIndex: 9))
+        #expect(!gate.claim(first, appearingIndex: 19))
+
+        gate.update(second, isLoading: true)
+        #expect(!gate.claim(second, appearingIndex: 39))
+        gate.update(second, isLoading: false)
+        #expect(!gate.claim(first, appearingIndex: 19))
+        #expect(!gate.claim(second, appearingIndex: 19))
+        #expect(gate.claim(second, appearingIndex: 39))
+    }
+
+    @Test("过滤补页消费同一页，失败后忙闲切换不会自动重试")
+    @MainActor
+    func fillAndVisibleRowShareAttempt() {
+        let gate = RepoCardPaginationGate()
+        let first = RepoCardPaginationPage(identity: "filter", visibleItemCount: 3, loadedItemCount: 20, hasMore: true)
+        gate.update(first, isLoading: false)
+        #expect(gate.claim(first, appearingIndex: nil))
+        #expect(!gate.claim(first, appearingIndex: 2))
+        gate.update(first, isLoading: true)
+        gate.update(first, isLoading: false)
+        #expect(!gate.claim(first, appearingIndex: nil))
+
+        let changedQuery = RepoCardPaginationPage(identity: "new", visibleItemCount: 3, loadedItemCount: 20, hasMore: true)
+        gate.update(changedQuery, isLoading: false)
+        #expect(!gate.claim(first, appearingIndex: 2))
+        #expect(gate.claim(changedQuery, appearingIndex: nil))
+    }
+
+    @Test("同一页失败只接受明确重试，游标前进后可继续预取")
+    @MainActor
+    func retriesFailedPageAndAdvancesCursor() {
+        let gate = RepoCardPaginationGate()
+        let page = RepoCardPaginationPage(
+            identity: "weekly", visibleItemCount: 20, loadedItemCount: 20, hasMore: true, position: 1
+        )
+        gate.update(page, isLoading: false)
+        #expect(gate.claim(page, appearingIndex: 19))
+        #expect(!gate.claim(page, appearingIndex: 19))
+        #expect(gate.claimRetry(page))
+        #expect(!gate.claimRetry(page))
+        gate.finishRetry(page)
+        #expect(gate.claimRetry(page))
+        var next = page
+        next.position = 2
+        gate.update(next, isLoading: false)
+        gate.finishRetry(page)
+        #expect(!gate.claimRetry(page))
+        #expect(gate.claim(next, appearingIndex: 19))
+    }
+
+    @Test("同查询留住卡片偏移，行消失时沿用幸存邻项原位置")
+    @MainActor
+    func anchorsKeepCutOffAndNearestVisibleRow() {
+        let positions = RepoCardScrollPositions()
+        let anchor = RepoCardScrollAnchor(candidates: [.init(id: 40, offset: -17), .init(id: 41, offset: 96)])
+        positions.save(anchor, for: "account1:listA")
+        let saved = positions.anchor(for: "account1:listA")
+        #expect(saved?.surviving(in: [40, 41])?.offset == -17)
+        #expect(saved?.surviving(in: [41, 42])?.id == AnyHashable(41))
+        #expect(saved?.surviving(in: [41, 42])?.offset == 96)
+        #expect(saved?.surviving(in: [38, 42], previousOrder: [38, 39, 40, 41, 42])?.id == AnyHashable(42))
+        #expect(positions.anchor(for: "account2:listA") == nil)
+    }
+
+    @Test("翻转和非翻转文档均维持半张卡片的视口内偏移")
+    func anchorCorrectionUsesDocumentCoordinates() {
+        let anchor = RepoCardScrollAnchor.Candidate(id: 40, offset: -17)
+        let viewport = CGRect(x: 0, y: 50, width: 400, height: 600)
+        let flippedRow = CGRect(x: 0, y: 80, width: 400, height: 100)
+        let unflippedRow = CGRect(x: 0, y: 520, width: 400, height: 100)
+        #expect(anchor.correction(row: flippedRow, viewport: viewport, isFlipped: true) == 47)
+        #expect(anchor.correction(row: unflippedRow, viewport: viewport, isFlipped: false) == -47)
+    }
+
+    @Test("新查询从二十项开始，回切保留自己的展开范围")
+    func pageWindowsAreIndependent() {
+        var windows = RepoCardPageWindows<String>()
+        windows.remember(60, for: "A")
+        #expect(windows["A"] == 60)
+        #expect(windows["B"] == 20)
+        windows.remember(40, for: "B")
+        windows.remember(20, for: "A")
+        #expect(windows["A"] == 60)
+        #expect(windows["B"] == 40)
     }
 
     @Test("短列表和边界索引保持安全")

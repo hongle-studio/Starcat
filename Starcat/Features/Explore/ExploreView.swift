@@ -18,6 +18,7 @@ struct ExploreView: View {
     /// 由 Repo List 窗口会话持有，跨 Manage / Explore / Activity 切换不销毁。
     let discoveryViewModel: ExploreDiscoveryViewModel
     let linuxDoListModel: LinuxDoListModel
+    let xProjectsListModel: XProjectsListModel
     let recommendationHistoryModel: RecommendationHistoryListModel
     let onShowDailyRecommendations: () -> Void
     @Binding var trendingViewModel: TrendingViewModel?
@@ -53,6 +54,8 @@ struct ExploreView: View {
                 trendingContent
             case .weekly:
                 weeklyContent
+            case .xProjects:
+                XProjectsView(model: xProjectsListModel)
             case .awesome:
                 awesomeContent
             case .discover, .popular, .newReleases:
@@ -78,7 +81,7 @@ struct ExploreView: View {
             switch mode {
             case .trending:
                 clearDiscoverySelection()
-            case .recommendations, .weekly:
+            case .recommendations, .xProjects, .weekly:
                 clearTrendingSelection()
                 clearDiscoverySelection()
             case .awesome:
@@ -202,7 +205,6 @@ private struct ExploreDiscoveryListView: View {
     @Environment(\.locale) private var locale
     @State private var libraryStateMap: [Int64: LibraryState] = [:]
     @State private var wikiAvailabilityMap: [Int64: Bool] = [:]
-    @State private var rowRevealRevision = 0
     @State private var isQuickSearchExpanded = false
     @State private var quickSearchDraft = ""
     @State private var quickSearchQuery = ""
@@ -221,8 +223,10 @@ private struct ExploreDiscoveryListView: View {
             await Task.yield()
             guard !Task.isCancelled else { return }
             let requestedIdentity = queryIdentity
-            selectedRepoID = nil
-            selectedRepo = nil
+            if viewModel.publishedQueryIdentity != requestedIdentity {
+                selectedRepoID = nil
+                selectedRepo = nil
+            }
             async let libraryLoad: Void = reloadLibraryStateMap()
             if settings.libraryFilter != .all {
                 await libraryLoad
@@ -256,10 +260,9 @@ private struct ExploreDiscoveryListView: View {
         .task {
             await observeLibraryStateChanges()
         }
-        .task(id: settings.wikiAvailabilityFilter.rawValue) {
-            await reloadWikiAvailabilityMap(for: viewModel.repos)
-        }
-        .task(id: "\(skillScanScope):\(viewModel.reposRevision):\(skillCandidates.map(\.id)):\(dependencies.repoSkillStore.paginationRevision)") {
+        // 技能筛选关闭时候选构造（逐 repo 过滤）没有消费方；
+        // 任务身份在此场景取常量，状态变化不再白算 skillCandidates，任务体 guard 天然 no-op。
+        .task(id: settings.skillFilter == .any ? "skills-off" : "\(skillScanScope):\(viewModel.reposRevision):\(skillCandidates.map(\.id)):\(dependencies.repoSkillStore.paginationRevision)") {
             guard settings.skillFilter != .any else { return }
             dependencies.repoSkillStore.enqueue(skillCandidates, scope: skillScanScope)
             await fillSkillResults()
@@ -273,11 +276,9 @@ private struct ExploreDiscoveryListView: View {
             applySelectionPolicy()
             reportRepoCount()
         }
-        .onChange(of: viewModel.publishedQueryIdentity) { _, publishedIdentity in
-            // reposRevision 会在骨架屏仍显示时提前变化；只有当前查询正式发布后才触发行动画。
-            // 分页和同查询刷新不会改变 published identity，因此不会重复播放首屏 reveal。
-            guard publishedIdentity == queryIdentity else { return }
-            rowRevealRevision &+= 1
+        .onChange(of: settings.skillScanFilterIdentity) { _, _ in
+            applySelectionPolicy()
+            reportRepoCount()
         }
         .onChange(of: settings.openFirstDetailOnCategoryChange) { _, enabled in
             guard enabled else { return }
@@ -408,29 +409,26 @@ private struct ExploreDiscoveryListView: View {
     }
 
     private var content: some View {
-        VStack(spacing: 0) {
-            cacheWarningBanner
+        let repos = viewModel.presentationRepos(for: queryIdentity)
+        return VStack(spacing: 0) {
+            if hasPublishedCurrentQuery { cacheWarningBanner }
 
-            // 与星标 / 周刊一致：用 if/else 按状态切换骨架 / 空态 / 错误 / 列表，而非 ZStack+opacity。
-            // ZStack 里列表宿主始终保留但 opacity=0，会让行 reveal 在隐藏期间播放、被 opacity 吞掉，
-            // 最终列表「直接全部显示」而非逐行淡入。改成 if/else 让列表在数据就位后新鲜创建，reveal 可见。
-            if !hasPublishedCurrentQuery || (viewModel.isLoading && viewModel.repos.isEmpty) {
-                RepoSkeletonListView(rowCount: 10)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = viewModel.loadError, viewModel.repos.isEmpty {
-                ExploreEmptyState(
-                    systemImage: "exclamationmark.triangle",
-                    titleKey: "error.loadFailed",
-                    subtitleText: error
-                )
-            } else if viewModel.repos.isEmpty {
-                ExploreEmptyState(
-                    businessIcon: mode.businessIcon,
-                    titleKey: "explore.empty.title",
-                    subtitleKey: "explore.empty.subtitle"
-                )
-            } else {
-                repoList
+            MiddleListPresentation(showsSkeleton: repos == nil, rowCount: 10) {
+                if hasPublishedCurrentQuery, let error = viewModel.loadError, repos?.isEmpty == true {
+                    ExploreEmptyState(
+                        systemImage: "exclamationmark.triangle",
+                        titleKey: "error.loadFailed",
+                        subtitleText: error
+                    )
+                } else if let repos, !repos.isEmpty {
+                    repoList(repos)
+                } else {
+                    ExploreEmptyState(
+                        businessIcon: mode.businessIcon,
+                        titleKey: "explore.empty.title",
+                        subtitleKey: "explore.empty.subtitle"
+                    )
+                }
             }
         }
     }
@@ -454,8 +452,10 @@ private struct ExploreDiscoveryListView: View {
         dependencies.exploreMultiSelectionStore
     }
 
-    private var repoList: some View {
+    private func repoList(_ repos: [DiscoveryRepoDTO]) -> some View {
         let store = exploreStore
+        let indexedRepos = indexedRepos(for: repos)
+        let presentation = "discovery:\(queryIdentity):\(settings.skillScanFilterIdentity)"
         return List {
             ForEach(indexedRepos) { item in
                 let repo = item.repo
@@ -483,58 +483,31 @@ private struct ExploreDiscoveryListView: View {
                             : (selectedRepoID == repo.repoID),
                         selectionNamespace: store.isActive ? nil : selectionSpace
                     )
-                    .id(repoRowIdentity(for: repo))
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .listRowReveal(
-                    index: item.index,
-                    snapshotID: rowRevealRevision
-                )
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
-                .automaticListPagination(
-                    appearingIndex: item.index,
-                    visibleItemCount: indexedRepos.count,
-                    loadedItemCount: viewModel.repos.count,
-                    hasMore: viewModel.nextPage != nil,
-                    // 只用 isLoading 做闸门，不掺 isRefreshing：SWR 后台刷新几乎覆盖
-                    // 每次进入分类的头几秒，若一并拦截，快速滚动触发的请求会被整体
-                    // 吞掉且刷新完成后无法经 onChange 恢复（见 loadMoreIfNeeded 注释）。
-                    isLoading: viewModel.isLoading,
-                    identity: queryIdentity
-                ) {
-                    await viewModel.loadMoreIfNeeded(
-                        repository: dependencies.discoveryRepository,
-                        currentRepo: repo,
-                        appearingIndex: item.index,
-                        visibleItemCount: indexedRepos.count,
-                        mode: mode,
-                        language: mode == .discover ? nil : selectedLanguage,
-                        topic: mode == .discover ? selectedTopic : nil,
-                        platform: mode == .discover ? selectedPlatform : nil,
-                        sort: currentSort,
-                        searchQuery: quickSearchQuery,
-                        licenseFilter: settings.licenseFilter
-                    )
-                }
+                .repoCardListRow(id: repo.repoID, index: item.index)
             }
         }
         .listStyle(.inset)
+        .repoCardListViewport(query: presentation, ids: indexedRepos.map { $0.repo.repoID })
         .alternatingRowBackgrounds()
-        .automaticListPaginationFill(
+        .linuxDoSourceBadges(for: indexedRepos.map { $0.repo.repoID })
+        .automaticListPagination(
             visibleItemCount: indexedRepos.count,
             loadedItemCount: viewModel.repos.count,
-            hasMore: viewModel.nextPage != nil,
-            // 与行级触发器同口径：SWR 后台刷新不拦截分页（见上方注释）。
+            hasMore: hasPublishedCurrentQuery && viewModel.nextPage != nil,
+            // SWR 刷新保留可浏览的本地快照，只有首次加载占用分页入口。
             isLoading: viewModel.isLoading,
-            identity: queryIdentity
+            identity: presentation,
+            fillsFilteredWindow: settings.skillFilter == .any,
+            sourceRevision: viewModel.reposRevision
         ) {
             await viewModel.loadMoreIfNeeded(
                 repository: dependencies.discoveryRepository,
-                currentRepo: viewModel.repos.last,
-                appearingIndex: nil,
-                visibleItemCount: indexedRepos.count,
+                currentRepo: nil,
                 mode: mode,
                 language: mode == .discover ? nil : selectedLanguage,
                 topic: mode == .discover ? selectedTopic : nil,
@@ -545,6 +518,11 @@ private struct ExploreDiscoveryListView: View {
             )
         }
         .scrollContentBackground(.hidden)
+        .onChange(of: indexedRepos.map(\.id)) {
+            guard settings.repoCardNeedsLocalFiltering else { return }
+            applySelectionPolicy()
+            reportRepoCount()
+        }
         .refreshable {
             let requestedIdentity = queryIdentity
             await viewModel.reload(
@@ -566,7 +544,7 @@ private struct ExploreDiscoveryListView: View {
         .background {
             let store = exploreStore
             Button {
-                let visibleRepos = globalFilteredRepos(viewModel.repos)
+                let visibleRepos = globalFilteredRepos(repos)
                 let snapshots = visibleRepos.map {
                     SelectionSnapshot(ghRepoId: $0.repoID, owner: $0.owner, name: $0.name)
                 }
@@ -578,13 +556,11 @@ private struct ExploreDiscoveryListView: View {
             .disabled(!store.isActive)
             .hidden()
         }
-        .task(id: viewModel.reposRevision) {
-            // 首屏先提交，再补当前 20 条的辅助信号，避免与 row 构造抢同一帧。
-            await Task.yield()
-            let repoIDs = viewModel.repos.map(\.repoID)
+        .repoCardPageSignals(for: repos, revision: "\(presentation):\(viewModel.reposRevision)") { newRepos in
+            let repoIDs = newRepos.map(\.repoID)
             async let openSSF: Void = dependencies.openSSFScoreStore.loadCachedScores(for: repoIDs)
             async let health: Void = dependencies.repoHealthStore.loadCachedSnapshots(for: repoIDs)
-            async let wiki: Void = reloadWikiAvailabilityMap(for: viewModel.repos)
+            async let wiki: Void = reloadWikiAvailabilityMap(for: newRepos)
             _ = await (openSSF, health, wiki)
             guard !Task.isCancelled else { return }
             applySelectionPolicy()
@@ -621,7 +597,7 @@ private struct ExploreDiscoveryListView: View {
             return discoverySignalMetadata(for: repo)
         case .newReleases:
             return releaseFooterMetadata(for: repo)
-        case .recommendations, .trending, .weekly, .awesome:
+        case .recommendations, .trending, .xProjects, .weekly, .awesome:
             return nil
         }
     }
@@ -651,14 +627,8 @@ private struct ExploreDiscoveryListView: View {
         return nil
     }
 
-    private func repoRowIdentity(for repo: DiscoveryRepoDTO) -> String {
-        // 同一个 repo 可能同时出现在发现 / 热门 / 新发布；把 mode 和 release 时间纳入
-        // row 内容 identity，避免 SwiftUI List 复用旧卡片导致新发布的发布时间 chip 不刷新。
-        "\(mode.id)-\(repo.repoID)-\(repo.latestReleaseAt ?? "__no_release__")"
-    }
-
-    private var indexedRepos: [IndexedDiscoveryRepo] {
-        globalFilteredRepos(viewModel.repos)
+    private func indexedRepos(for repos: [DiscoveryRepoDTO]) -> [IndexedDiscoveryRepo] {
+        globalFilteredRepos(repos)
             .enumerated()
             .map { IndexedDiscoveryRepo(index: $0.offset, repo: $0.element) }
     }
@@ -734,7 +704,7 @@ private struct ExploreDiscoveryListView: View {
         libraryStateMap = (try? await dependencies.repoNoteRepository.fetchAllLibraryStateMap()) ?? [:]
     }
 
-    private func reloadWikiAvailabilityMap(for repos: [DiscoveryRepoDTO]) async {
+    private func reloadWikiAvailabilityMap(for repos: some Collection<DiscoveryRepoDTO>) async {
         guard settings.wikiAvailabilityFilter != .unknown else {
             wikiAvailabilityMap = [:]
             return
@@ -744,7 +714,7 @@ private struct ExploreDiscoveryListView: View {
         }
         let snapshot = await WikiAvailabilitySnapshotLoader.load(requests: requests)
         guard !Task.isCancelled else { return }
-        wikiAvailabilityMap = snapshot
+        wikiAvailabilityMap.merge(snapshot) { _, latest in latest }
     }
 
     private func observeLibraryStateChanges() async {
@@ -786,7 +756,8 @@ private struct ExploreDiscoveryListView: View {
     }
 
     private func applySelectionPolicy() {
-        let repos = settings.skillFilter == .any ? viewModel.repos : globalFilteredRepos(viewModel.repos)
+        guard hasPublishedCurrentQuery else { return }
+        let repos = globalFilteredRepos(viewModel.repos)
         guard !repos.isEmpty else {
             selectedRepoID = nil
             selectedRepo = nil
@@ -798,6 +769,7 @@ private struct ExploreDiscoveryListView: View {
             return
         }
         guard settings.openFirstDetailOnCategoryChange else {
+            selectedRepoID = nil
             selectedRepo = nil
             return
         }
@@ -807,7 +779,8 @@ private struct ExploreDiscoveryListView: View {
     }
 
     private func reportRepoCount() {
-        onRepoCountChange(settings.skillFilter == .any ? viewModel.total : globalFilteredRepos(viewModel.repos).count)
+        guard hasPublishedCurrentQuery else { return }
+        onRepoCountChange(settings.repoCardNeedsLocalFiltering ? globalFilteredRepos(viewModel.repos).count : viewModel.total)
     }
 
     private var skillScanScope: String {
@@ -824,8 +797,11 @@ private struct ExploreDiscoveryListView: View {
     /// 来源页没有命中时仍向后消费；每次最多补 20 页，并始终显示已核实数量。
     private func fillSkillResults() async {
         for _ in 0..<20 {
-            guard !Task.isCancelled, settings.skillFilter != .any,
-                  indexedRepos.count < 40, viewModel.nextPage != nil, !viewModel.isLoading else { return }
+            guard !Task.isCancelled, settings.skillFilter != .any, !viewModel.isLoading,
+                  ListPaginationPolicy.shouldFillVisibleWindow(
+                    visibleItemCount: indexedRepos(for: viewModel.repos).count,
+                    hasMore: viewModel.nextPage != nil
+                  ) else { return }
             guard skillPageBudget.claim(scope: "\(skillScanScope):\(dependencies.repoSkillStore.paginationRevision)") else { return }
             let count = viewModel.repos.count
             await viewModel.loadMoreIfNeeded(

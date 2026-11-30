@@ -21,6 +21,7 @@ struct ActivityReleaseDetailContent: View {
     let repo: Repo
     let releases: [ReleaseRecord]
     let onScrollReport: (RepoDetailScrollReport) -> Void
+    @Environment(RepoNotesWorkspace.self) private var notesWorkspace: RepoNotesWorkspace?
 
     /// 默认展开最新一条 Release，其余折叠。
     ///
@@ -39,6 +40,25 @@ struct ActivityReleaseDetailContent: View {
     @State private var downloadToastFileURL: URL?
 
     var body: some View {
+        VStack(spacing: 0) {
+            if notesWorkspace != nil {
+                RepoNotesEntry()
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 8)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: RepoDetailAIOverlayTopInsetPreference.self,
+                                value: proxy.size.height
+                            )
+                        }
+                    }
+            }
+            timeline
+        }
+    }
+
+    private var timeline: some View {
         ScrollView {
             if releases.isEmpty {
                 emptyState
@@ -79,6 +99,7 @@ struct ActivityReleaseDetailContent: View {
         .onChange(of: releaseIDs) { _, _ in
             syncDefaultExpansionIfNeeded(force: true)
         }
+        .disclosureScrolling()
         // 与 README 详情页的 `ReadmeStateView.frame(maxWidth:maxHeight:)` 对齐：
         // body slot 必须吃满 Scaffold 剩余空间，滚动才发生在内容区自身，而不是让
         // 外层布局按内容高度重新测量。否则顶部折叠虽然能被 offset 驱动，但视觉节奏
@@ -199,6 +220,7 @@ struct ActivityReleaseDetailContent: View {
         if let markdown = release.bodyMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines),
            !markdown.isEmpty {
             Markdown(GitHubMarkdownPreparing.prepare(markdown))
+                .starcatMarkdownStyle()
                 .textSelection(.enabled)
                 // 与订阅发布时间线同一套：大截图按详情栏宽度等比缩小，避免被卡片裁切。
                 .fittedGitHubMarkdownImages()
@@ -213,10 +235,10 @@ struct ActivityReleaseDetailContent: View {
     private func assetsSection(_ release: ReleaseRecord) -> some View {
         let assets = ReleaseAssetCodec.decode(release.assetsJson)
         if !assets.isEmpty {
-            let isExpanded = expandedAssetReleaseIDs.contains(release.id)
+            let title = Text(String(format: String.l10n("releases.row.assetsCountFormat"), assets.count))
             DisclosureGroup(
                 isExpanded: Binding(
-                    get: { isExpanded },
+                    get: { expandedAssetReleaseIDs.contains(release.id) },
                     set: { expanded in
                         if expanded { expandedAssetReleaseIDs.insert(release.id) }
                         else { expandedAssetReleaseIDs.remove(release.id) }
@@ -240,21 +262,9 @@ struct ActivityReleaseDetailContent: View {
                 }
                 .padding(.top, 4)
             } label: {
-                Button {
-                    if isExpanded { expandedAssetReleaseIDs.remove(release.id) }
-                    else { expandedAssetReleaseIDs.insert(release.id) }
-                } label: {
-                    HStack {
-                        Text(String(format: String.l10n("releases.row.assetsCountFormat"), assets.count))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
+                title.font(.caption).foregroundStyle(.secondary)
             }
+            .disclosureGroupStyle(SettingsDisclosureGroupStyle(accessibilityLabel: title))
         }
     }
 

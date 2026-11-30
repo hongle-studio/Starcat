@@ -6,8 +6,11 @@
 //  不读取当前登录用户或 Keychain，不产生 GitHub 请求。
 //
 
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
+import WebKit
 @testable import Starcat
 
 private func node(_ id: Int) -> FollowGraphNode {
@@ -18,6 +21,211 @@ private func page(_ source: Int, _ targets: [Int], next: String? = nil, remainin
     .init(source: node(source), nodes: targets.map(node), cursor: next, hasNextPage: next != nil,
           totalCount: targets.count, remaining: remaining,
           resetAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600)))
+}
+
+/// 用不显示的 AppKit 窗口验证布局回调与覆盖层挂载的先后顺序。
+@MainActor
+@Suite("图谱覆盖层挂载")
+struct FollowGraphWindowOverlayTests {
+    @Test("图谱挂载等当前布局结束，已关闭的覆盖层不会迟到挂载")
+    func mountsAfterLayoutAndCancelsPendingPresentation() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true
+        )
+        let content = try #require(window.contentView)
+        let container = try #require(content.superview)
+        let probe = FollowGraphWindowOverlay<EmptyView>.Probe()
+        let coordinator = FollowGraphWindowOverlay<EmptyView>.Coordinator()
+        content.addSubview(probe)
+        defer { coordinator.detach() }
+
+        coordinator.update(AnyView(EmptyView()), from: probe)
+        coordinator.detach()
+        await afterQueuedMount()
+        #expect(coordinator.host == nil)
+
+        let windowFrame = window.frame
+        coordinator.update(AnyView(EmptyView()), from: probe)
+        #expect(coordinator.host == nil)
+        await afterQueuedMount()
+        let host = try #require(coordinator.host)
+        #expect(host.superview === container)
+        #expect(host.frame == container.bounds)
+        #expect(window.frame == windowFrame)
+        window.setContentSize(NSSize(width: 920, height: 660))
+        #expect(host.frame == container.bounds)
+        coordinator.detach()
+        #expect(host.superview == nil)
+    }
+
+    private func afterQueuedMount() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+}
+
+/// 离屏窗口复现图谱覆盖层的挂载方式，测试原生移动经过 WebKit 和真实拾取画布后的结果。
+@MainActor
+@Suite("星标图谱悬停")
+struct StarHistoryCanvasHoverTests {
+    @Test("鼠标移入仓库只放大节点，移出后恢复原尺寸")
+    func forwardsMouseMoveToLiveCanvas() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let container = try #require(window.contentView?.superview)
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        // 离屏 WebKit 会停掉显示帧并延迟拾取画布的计时器。两者共用测试时钟，
+        // 命中和绘制仍由打包后的真实画布完成。
+        configuration.userContentController.addUserScript(WKUserScript(source: """
+            Object.defineProperty(document, 'hidden', {value: false});
+            const getContext = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (kind, options) {
+                const context = getContext.apply(this, arguments);
+                if (kind === '2d' && options?.willReadFrequently) window.testPickingContext = context;
+                return context;
+            };
+            let now = performance.now();
+            const timeOrigin = Date.now() - now;
+            Object.defineProperty(performance, 'now', {value: () => now});
+            Date.now = () => timeOrigin + now;
+            const queuedFrames = new Map();
+            const timers = new Map();
+            let lastHandle = 0;
+            window.requestAnimationFrame = callback => {
+                queuedFrames.set(++lastHandle, callback);
+                return lastHandle;
+            };
+            window.cancelAnimationFrame = id => queuedFrames.delete(id);
+            window.setTimeout = (callback, delay = 0, ...args) => {
+                timers.set(++lastHandle, {at: now + delay, run: () => callback(...args)});
+                return lastHandle;
+            };
+            window.clearTimeout = id => timers.delete(id);
+            window.renderTestFrame = () => {
+                now += 32;
+                for (const [id, timer] of [...timers]) {
+                    if (timer.at <= now && timers.delete(id)) timer.run();
+                }
+                for (const [id, callback] of [...queuedFrames]) {
+                    if (queuedFrames.delete(id)) callback(now);
+                }
+            };
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let events = CanvasEvents()
+        configuration.userContentController.add(events, name: "followGraph")
+        let web = StarHistoryTrackingWebView(frame: container.bounds, configuration: configuration)
+        container.addSubview(web, positioned: .above, relativeTo: nil)
+        web.updateTrackingAreas()
+        #expect(web.trackingAreas.contains { ($0.owner as? WKWebView) === web && $0.options.contains(.mouseMoved) })
+        defer {
+            web.evaluateJavaScript("window.followGraph?.destroy()")
+            web.stopLoading()
+            web.removeFromSuperview()
+        }
+
+        let pageURL = try #require(Bundle.main.url(forResource: "follow-graph", withExtension: "html"))
+        web.loadFileURL(pageURL, allowingReadAccessTo: pageURL.deletingLastPathComponent())
+        for _ in 0..<150 where !events.ready {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(events.ready)
+        _ = try await web.evaluateJavaScript("""
+            const canvas = document.querySelector('#graph canvas');
+            const context = canvas.getContext('2d');
+            const movePointer = window.followGraph.movePointer;
+            window.followGraph.movePointer = location => {
+                window.testPointer = location;
+                movePointer(location);
+            };
+            const drawImage = context.drawImage;
+            context.drawImage = function (image, left, top, width, height) {
+                const centerX = left + width / 2, centerY = top + height / 2;
+                if (Math.hypot(centerX, centerY) > 1) {
+                    const transform = this.getTransform();
+                    const scale = window.devicePixelRatio;
+                    window.repoDraw = [
+                        (centerX * transform.a + transform.e) / scale,
+                        (centerY * transform.d + transform.f) / scale,
+                        width
+                    ];
+                }
+                return drawImage.apply(this, arguments);
+            };
+            window.testRepoSample = () => {
+                const sample = window.repoDraw;
+                if (!sample || !window.testPickingContext) return null;
+                const [centerX, centerY] = sample;
+                const pixel = window.testPickingContext.getImageData(
+                    centerX * devicePixelRatio, centerY * devicePixelRatio, 1, 1
+                );
+                return pixel.data[3] > 0 ? sample : null;
+            };
+            window.followGraph.update({
+                sequence: 1, session: 'hover-test', root: 'account', kind: 'stars',
+                revision: 1, dark: true, reduceMotion: false, active: true,
+                nodes: [{id: 'account', name: 'Viewer'}, {id: 'repo', name: 'owner/repo', position: 1}],
+                links: []
+            });
+            for (let frame = 0; frame < 4; frame++) window.renderTestFrame();
+            window.followGraph.update({
+                sequence: 2, session: 'hover-test', root: 'account', kind: 'stars',
+                starSeek: {fraction: 1, revision: 1}
+            });
+            for (let frame = 0; frame < 32; frame++) window.renderTestFrame();
+            true;
+            """)
+
+        let baseline = try await waitForDraw(in: web, phase: "节点入场") { $0 > 0 }
+        let point = CGPoint(x: baseline[0], y: web.isFlipped ? baseline[1] : web.bounds.height - baseline[1])
+        let movement = try #require(NSEvent.mouseEvent(
+            with: .mouseMoved, location: web.convert(point, to: nil), modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 0, pressure: 0
+        ))
+        web.mouseMoved(with: movement)
+        let expanded = try await waitForDraw(in: web, phase: "悬停放大") { abs($0 - baseline[2] * 1.15) < 0.01 }
+        #expect(expanded[2] > baseline[2])
+        #expect(events.selectionCount == 0)
+
+        web.mouseExited(with: movement)
+        _ = try await waitForDraw(in: web, phase: "移出恢复") { abs($0 - baseline[2]) < 0.01 }
+        #expect(events.selectionCount == 0)
+    }
+
+    private func waitForDraw(in web: WKWebView, phase: String, matching: (Double) -> Bool) async throws -> [Double] {
+        var sample: [Double]?
+        for _ in 0..<150 {
+            sample = try await web.evaluateJavaScript("window.renderTestFrame(); window.testRepoSample()") as? [Double]
+            if let sample, sample.count == 3, matching(sample[2]) { return sample }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let trace = try await web.evaluateJavaScript("JSON.stringify({draw: window.repoDraw, pointer: window.testPointer})")
+        try #require(
+            sample.map { $0.count == 3 && matching($0[2]) } == true,
+            "\(phase)的画布采样为 \(String(describing: trace))"
+        )
+        return try #require(sample)
+    }
+
+    private final class CanvasEvents: NSObject, WKScriptMessageHandler {
+        var ready = false
+        var selectionCount = 0
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            let type = (message.body as? [String: Any])?["type"] as? String
+            if type == "ready" { ready = true }
+            if type == "select" { selectionCount += 1 }
+        }
+    }
 }
 
 @Suite("FollowGraph graph semantics")
@@ -626,6 +834,25 @@ struct FollowGraphStoreTests {
         let url = root.appendingPathComponent("1/snapshot.json")
         try Data("broken".utf8).write(to: url)
         #expect(await cache.load(account: "1") == nil)
+    }
+
+    @Test("关注与粉丝快照首读自动压缩旧 JSON", arguments: [FollowGraphRelation.following, .followers])
+    func upgradesLegacyGraph(relation: FollowGraphRelation) async throws {
+        let (root, cache) = try temporaryCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let graph = FollowGraphSnapshot(root: node(1), relation: relation)
+        let name = relation == .following ? "snapshot.json" : "followers-snapshot.json"
+        let directory = root.appendingPathComponent("1", isDirectory: true)
+        let file = directory.appendingPathComponent(name)
+        let oldJSON = try JSONEncoder().encode(graph)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try oldJSON.write(to: file)
+
+        #expect(await cache.load(account: "1", relation: relation) == graph)
+        let migrated = try Data(contentsOf: file)
+        #expect(CacheJSONCodec.isCompressed(migrated))
+        #expect(try CacheJSONCodec.unpack(migrated) == oldJSON)
+        #expect(await cache.load(account: "1", relation: relation) == graph)
     }
 
     @Test("单页追加保持 cursor，末页才标记完整")

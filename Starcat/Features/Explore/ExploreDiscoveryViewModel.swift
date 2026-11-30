@@ -18,7 +18,7 @@ import Observation
 @Observable
 final class ExploreDiscoveryViewModel {
 
-    private static let pageSize = 20
+    private static let pageSize = ListPaginationPolicy.repoCardPageSize
     /// 语言 / Topic / 平台组合使用有界近期工作集，避免查询快照无限增长。
     private static let preparedSnapshotCapacity = 12
     /// Discovery 服务端默认每 3 小时刷新一次 bulk；客户端复用同一窗口，
@@ -56,6 +56,7 @@ final class ExploreDiscoveryViewModel {
     private var preparedSnapshots: [String: PreparedSnapshot] = [:]
     private var preparedSnapshotLRU: [String] = []
     private var page: Int = 1
+    private var pageWindows = RepoCardPageWindows<String>()
     private var inFlightRequestID = UUID()
     private var automaticRefreshBlockedUntil: Date?
     /// 定向测试确认 prepared snapshot 命中没有再次扫描 bulk；不参与 UI 逻辑。
@@ -63,6 +64,12 @@ final class ExploreDiscoveryViewModel {
 
     private struct PreparedSnapshot {
         let filteredRepos: [DiscoveryRepoDTO]
+    }
+
+    /// 视图首帧可能早于 reload 的 task。已派生的目标首屏可直接绘制，分页仍等正式发布。
+    func presentationRepos(for identity: String) -> [DiscoveryRepoDTO]? {
+        if publishedQueryIdentity == identity { return repos }
+        return preparedSnapshots[identity].map { Array($0.filteredRepos.prefix(pageWindows[identity])) }
     }
 
     func reload(
@@ -99,7 +106,9 @@ final class ExploreDiscoveryViewModel {
         // A → B → A 时直接提交已经派生好的快照。TTL 过期只触发后台 SWR，
         // 不让仍可用的列表重新退回骨架屏。
         if !showsRefreshIndicator, let prepared = preparedSnapshot(for: queryIdentity) {
-            publishPreparedSnapshot(prepared, bumpRevision: true)
+            if publishedQueryIdentity != queryIdentity {
+                publishPreparedSnapshot(prepared, query: queryIdentity, bumpRevision: true)
+            }
             publishedQueryIdentity = queryIdentity
             isLoading = false
             didPublishLocalSnapshot = true
@@ -279,8 +288,7 @@ final class ExploreDiscoveryViewModel {
         guard let nextPage else { return }
         // 只拦初次加载，不拦 SWR 后台刷新（isRefreshing）。进入分类时 summary/bulk 的
         // 3h 窗口几乎必然触发一次后台刷新，若用它拦截分页，快速滚动期间的所有触发都会
-        // 被吞掉；刷新完成后 publishPreparedSnapshot 重置回首屏且已加载数量不变，
-        // 共享 modifier 的 onChange 不会重新评估，需求就永久丢失（用户必须来回滚动才能续页）。
+        // 被吞掉；刷新结束后数量不变时，共享 modifier 的 onChange 未必会重新评估。
         // 本地切片在 MainActor 上串行执行，与刷新的替换发布之间没有竞态。
         guard !isLoading else { return }
         if let appearingIndex, let visibleItemCount {
@@ -299,6 +307,7 @@ final class ExploreDiscoveryViewModel {
         }
 
         page = nextPage
+        pageWindows.remember(page * Self.pageSize, for: queryIdentity)
         let previousCount = repos.count
         let upperBound = min(page * Self.pageSize, filteredLocalRepos.count)
         // 分页只追加新增区间。重建 0..<upperBound 的累计前缀会让越靠后的滚动
@@ -442,16 +451,21 @@ final class ExploreDiscoveryViewModel {
         )
         let prepared = PreparedSnapshot(filteredRepos: filtered)
         storePreparedSnapshot(prepared, for: identity)
-        publishPreparedSnapshot(prepared, bumpRevision: bumpRevision)
+        publishPreparedSnapshot(
+            prepared,
+            query: identity,
+            bumpRevision: bumpRevision
+        )
     }
 
     /// MainActor 只提交已准备好的首屏值；缓存命中和后台派生共用同一发布边界。
-    private func publishPreparedSnapshot(_ snapshot: PreparedSnapshot, bumpRevision: Bool) {
+    private func publishPreparedSnapshot(_ snapshot: PreparedSnapshot, query: String, bumpRevision: Bool) {
         filteredLocalRepos = snapshot.filteredRepos
         total = snapshot.filteredRepos.count
-        page = 1
-        repos = Array(snapshot.filteredRepos.prefix(Self.pageSize))
-        nextPage = snapshot.filteredRepos.count > repos.count ? 2 : nil
+        let pageCount = max(1, (total + Self.pageSize - 1) / Self.pageSize)
+        page = min(pageWindows[query] / Self.pageSize, pageCount)
+        repos = Array(snapshot.filteredRepos.prefix(page * Self.pageSize))
+        nextPage = total > repos.count ? page + 1 : nil
         if bumpRevision {
             reposRevision += 1
         }
@@ -518,7 +532,7 @@ final class ExploreDiscoveryViewModel {
                     return repo.language?.caseInsensitiveCompare(language) == .orderedSame
                 }
             }
-        case .recommendations, .trending, .weekly, .awesome:
+        case .recommendations, .trending, .xProjects, .weekly, .awesome:
             break
         }
 
@@ -661,7 +675,7 @@ final class ExploreDiscoveryViewModel {
             return repo.popularityScore ?? repo.score ?? 0
         case .newReleases:
             return repo.releaseScore ?? repo.score ?? 0
-        case .recommendations, .trending, .weekly, .awesome:
+        case .recommendations, .trending, .xProjects, .weekly, .awesome:
             // 趋势 / 周刊 / Awesome 不应进入 ExploreDiscoveryViewModel；这里保留兜底只为
             // 防止未来误传导致排序崩溃，正式 UI 分别由各自列表承载。
             return repo.trendingScore ?? repo.score ?? 0
@@ -735,7 +749,7 @@ final class ExploreDiscoveryViewModel {
             return snapshot.summary.mode(discoveryMode)?.total == 0
         case .discover:
             return true
-        case .recommendations, .trending, .weekly, .awesome:
+        case .recommendations, .trending, .xProjects, .weekly, .awesome:
             return false
         }
     }
@@ -744,7 +758,7 @@ final class ExploreDiscoveryViewModel {
         switch mode {
         case .discover:
             return "discover"
-        case .recommendations, .trending, .weekly, .awesome:
+        case .recommendations, .trending, .xProjects, .weekly, .awesome:
             return ""
         case .popular:
             return "popular"

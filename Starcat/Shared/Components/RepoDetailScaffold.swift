@@ -151,7 +151,20 @@ struct RepoDetailToastRequest {
 struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
 
     /// 当前 repo（驱动 Hero header 视觉）。
-    let repo: Repo
+    private let suppliedRepo: Repo
+    @State private var accessReadback: Repo?
+    @State private var readbackScope: RepoDetailDatabaseScope?
+    @State private var accessRevision = 0
+    @State private var recheckingRepoID: Int64?
+    @State private var recheckErrorRepoID: Int64?
+
+    private var repo: Repo {
+        guard let accessReadback, accessReadback.id == suppliedRepo.id,
+              readbackScope == RepoDetailDatabaseScope(dependencies),
+              let checkedAt = accessReadback.accessCheckedAt,
+              checkedAt > (suppliedRepo.accessCheckedAt ?? "") else { return suppliedRepo }
+        return accessReadback
+    }
 
     /// 详情页通用视图数据（trailingActions / translation / backendHint）。
     let viewData: RepoDetailViewData
@@ -211,7 +224,7 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
     @State private var metadataPanelHeight: CGFloat = 0
 
     /// 父级详情栏明确提议的可用高度。Hero 超高时用它计算内部滚动视口，
-    /// 避免 480pt 笔记和 AI 步骤面板把下方 README 完全挤出屏幕。
+    /// 避免元信息与标签把下方 README 完全挤出屏幕。
     ///
     /// 这里不能再测量 Scaffold 自己布局完成后的高度：AI 面板会抬高子树自然高度，
     /// 自测结果再反过来放宽 Hero 上限会形成尺寸反馈，最终让 NavigationSplitView
@@ -236,10 +249,10 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
     /// 推荐列表 popover 展示状态。只有 `recommendationVM.items` 非空时才允许打开。
     @State private var showsRecommendations = false
 
-    /// Manage 详情 README / 洞察切换行高度。其它场景保持 0，AI 浮层用原来的 16pt 顶距。
+    /// 正文顶部入口栏的实际高度。同高切仓时上报值不变，保留当前测量结果。
     @State private var aiOverlayTopChromeInset: CGFloat = 0
 
-    /// README 状态栏真实高度。AI 浮层底边贴在状态栏上沿，而不是覆盖状态栏。
+    /// README 状态栏真实高度，供 AI 摘要与笔记浮层共同避让。
     @State private var aiOverlayBottomChromeInset: CGFloat = 0
 
     /// 当前 repo 的真实知识库状态。
@@ -269,7 +282,8 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
 
     /// nil 让 Hero 隐藏入口；显式闭包类型也避免把条件方法引用塞进大型 ViewBuilder。
     private var issuesEntryAction: (() -> Void)? {
-        guard showsIssuesEntry, !repo.isPrivate, !repo.owner.isEmpty, !repo.name.isEmpty else { return nil }
+        guard showsIssuesEntry, ProjectPrivacyPolicy.allowsPublicService(for: repo),
+              !repo.owner.isEmpty, !repo.name.isEmpty else { return nil }
         return { openIssuesWorkspace() }
     }
 
@@ -304,6 +318,20 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
     /// 为什么不能等首次点击再创建：VM 写入与 popover/sheet 内容求值同事务时，
     /// 内容可能先于 VM 写入求值 → 空内容的小圆圈浮层（2026-11-01 dong4j 反馈）。
     @State private var repoIssuesVM: RepoIssuesViewModel?
+
+    @State private var subscriberCountRefreshRequest: (fullName: String, scope: RepoDetailDatabaseScope, id: UUID)?
+
+    /// 刷新信号只对点击时的仓库和账号有效，切换详情后不会继承上一页的主动刷新。
+    private var subscriberCountRefresh: RepoSubscriberCountRefresh {
+        let scope = RepoDetailDatabaseScope(dependencies)
+        let fullName = repo.fullName
+        let request = subscriberCountRefreshRequest
+        let id = request?.fullName == fullName && request?.scope == scope ? request?.id : nil
+        return RepoSubscriberCountRefresh(id: id) {
+            guard RepoDetailDatabaseScope(dependencies) == scope else { return }
+            subscriberCountRefreshRequest = (fullName, scope, UUID())
+        }
+    }
 
     // v2.2 修订（2026-06-16, dong4j）：原 `@State private var showSecurityScoreSheet`
     // 已下沉到 `RepoMetadataHeaderView` —— OpenSSF 入口图标从右上 trailing actions
@@ -364,7 +392,7 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
         @ViewBuilder heroExtension: @escaping () -> HeroExt,
         @ViewBuilder body: @escaping (@escaping (RepoDetailScrollReport) -> Void) -> Body
     ) {
-        self.repo = repo
+        self.suppliedRepo = repo
         self.viewData = viewData
         self.fallbackAccentColor = fallbackAccentColor
         self.starHelpKey = starHelpKey
@@ -409,55 +437,60 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
     }
 
     var body: some View {
-        // GeometryReader 在布局开始时就锁定 NavigationSplitView 给详情栏的真实 proposal。
-        // 子树即使因 AI 步骤、草稿或 480pt 编辑器突然增高，也只能在这个 viewport 内滚动，
-        // 不能把自己的自然高度继续向上传给三栏根容器。
         GeometryReader { proxy in
             let viewportSize = proxy.size
 
-            // v2.1 修订（2026-06-11）：原 `.overlay(alignment: .bottomTrailing)` 浮动刷新
-            // 按钮已删除（与 cacheFooter 内置按钮视觉重叠造成 bug,详见文件头 v2.1 修订段）。
-            VStack(alignment: .leading, spacing: 0) {
-                if let topBanner, !topBanner.isEmpty {
-                    Text(verbatim: topBanner)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .manageListFilterBarChrome()
-                        // 透明，让根节点 `detailHeroTintBackground` 透到这句和标题栏背后。
-                        .background(.clear)
-                    Divider()
-                }
-                metadataPanelViewport(availableHeight: viewportSize.height)
-                body_(updateScrollReport)
-                    .onPreferenceChange(RepoDetailAIOverlayTopInsetPreference.self) { newValue in
-                        guard aiOverlayTopChromeInset != newValue else { return }
-                        aiOverlayTopChromeInset = newValue
+            RepoNotesHost(repo: repo) { notesWorkspace in
+                VStack(alignment: .leading, spacing: 0) {
+                    if let topBanner, !topBanner.isEmpty {
+                        Text(verbatim: topBanner)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .manageListFilterBarChrome()
+                            .background(.clear)
+                        Divider()
                     }
-                    .onPreferenceChange(RepoDetailAIOverlayBottomInsetPreference.self) { newValue in
-                        guard aiOverlayBottomChromeInset != newValue else { return }
-                        aiOverlayBottomChromeInset = newValue
+                    metadataPanelViewport(availableHeight: viewportSize.height)
+                    if repo.accessState == .unavailable {
+                        unavailableRepositoryNotice
+                            .transition(.opacity)
                     }
-                    .overlay(alignment: .bottom) {
-                        if isRepositoryAIAvailable {
-                            // 所有 repo-backed 详情共用同一个底部 AI 主入口；独立窗口
-                            // 仍只能从该面板内部的“在独立窗口中打开”派生。
-                            RepoAIFloatingOverlay(
-                                repo: repo,
-                                topChromeInset: aiOverlayTopChromeInset,
-                                bottomChromeInset: aiOverlayBottomChromeInset
+                    body_(updateScrollReport)
+                        .onPreferenceChange(RepoDetailAIOverlayTopInsetPreference.self) { newValue in
+                            guard aiOverlayTopChromeInset != newValue else { return }
+                            aiOverlayTopChromeInset = newValue
+                        }
+                        .onPreferenceChange(RepoDetailAIOverlayBottomInsetPreference.self) { newValue in
+                            guard aiOverlayBottomChromeInset != newValue else { return }
+                            aiOverlayBottomChromeInset = newValue
+                        }
+                        .overlay(alignment: .bottom) {
+                            // 摘要使用 AppKit child window；打开抽屉时卸下锚点，避免它遮住笔记。
+                            if isRepositoryAIAvailable, notesWorkspace?.isDrawerOpen != true {
+                                RepoAIFloatingOverlay(
+                                    repo: repo,
+                                    topChromeInset: aiOverlayTopChromeInset,
+                                    bottomChromeInset: aiOverlayBottomChromeInset
+                                )
+                            }
+                        }
+                        .overlay {
+                            RepoNoteDrawerOverlay(
+                                workspace: notesWorkspace,
+                                verticalInsets: RepoDetailOverlayLayout.verticalInsets(
+                                    topChromeInset: aiOverlayTopChromeInset,
+                                    bottomChromeInset: aiOverlayBottomChromeInset
+                                )
                             )
                         }
-                    }
+                }
+                .frame(
+                    width: viewportSize.width,
+                    height: viewportSize.height,
+                    alignment: .top
+                )
             }
-            .frame(
-                width: viewportSize.width,
-                height: viewportSize.height,
-                alignment: .top
-            )
-            // 这是详情栏的最终隔离边界。正常内容通过 Hero / README 自己的滚动容器访问；
-            // clipped 只阻止异常的自然尺寸再次污染 NavigationSplitView 三栏布局。
-            .clipped()
             .onAppear {
                 updateDetailViewportHeight(viewportSize.height)
             }
@@ -465,6 +498,7 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
                 updateDetailViewportHeight(newHeight)
             }
         }
+        .environment(\.repoSubscriberCountRefresh, subscriberCountRefresh)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         // 根节点 tint：必须在 `CollapsibleRepoMetadataPanel` 外，否则 `.clipped()` 裁掉
         // 向上延伸；滚 README 折叠 hero 时同步淡出。
@@ -473,7 +507,8 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
                 language: repo.language,
                 fallback: fallbackAccentColor
             ),
-            opacity: 1 - metadataPanelCollapseProgress
+            opacity: 1 - metadataPanelCollapseProgress,
+            selectionID: viewData.heroSelectionID
         )
         // 切仓直接更新现有视图，避免入场位移让 Hero 在加载时上下抖动。
         // 保持 Scaffold / Notes / Tags / WKWebView 的结构身份，首帧统计仍在让出执行权后记录。
@@ -482,9 +517,16 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
             guard !Task.isCancelled else { return }
             PerformanceTracer.shared.mark(.repoDetailFirstFrame)
         }
+        .task(id: "\(suppliedRepo.id):\(accessRevision):\(dependencies.databaseScopeRevision)") {
+            await reloadAccessEvidence(repoID: suppliedRepo.id)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .repoAccessDidChange)) { notification in
+            guard let id = notification.userInfo?["repoId"] as? Int64, id == suppliedRepo.id else { return }
+            accessRevision &+= 1
+        }
         .navigationTitle(repo.name)
         .navigationSubtitle(repo.owner)
-        .task(id: wikiLookupKey(for: repo)) {
+        .task(id: "\(repo.id):\(repo.fullName):\(repo.accessState):\(repo.isPrivate)") {
             await loadWikiLinks(for: repo)
         }
         .onReceive(NotificationCenter.default.publisher(for: .wikiCacheDidChange)) { notification in
@@ -493,7 +535,7 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: .wikiCacheDidReset)) { notification in
             reloadWikiLinksIfReset(notification, for: repo)
         }
-        .task(id: repo.id, priority: .utility) {
+        .task(id: "\(repo.id):\(repo.accessState):\(repo.isPrivate)", priority: .utility) {
             // 推荐不是首屏必需数据；短暂延后可把主线程和 SQLite 资源让给 Hero / README。
             // task(id:) 会在连续切换时取消旧请求，避免后台追赶用户已经离开的仓库。
             try? await Task.sleep(for: .milliseconds(180))
@@ -562,7 +604,6 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
             // 下次打开由 `prepare(owner:repo:)` 复位到新仓库。
             issuesWindow?.dismissWorkspace()
             issuesWindow = nil
-            aiOverlayTopChromeInset = 0
             libraryState = .outsideLibrary
             isLibraryOperationInFlight = false
             isShowingUnstarDataChoice = false
@@ -797,8 +838,7 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
         return min(max((normalizedOffset - collapseStart) / collapseDistance, 0), 1)
     }
 
-    /// Hero 内部滚动视口。始终保留同一个 ScrollView 结构，避免长笔记展开后
-    /// 因条件分支重建 `RepoNotesSection`，进而丢失编辑 buffer 或中断 AI 会话。
+    /// Hero 内部滚动视口。保留同一个 ScrollView 结构，避免折叠时重建标签或阅读状态控件。
     private func metadataPanelViewport(availableHeight: CGFloat) -> some View {
         ScrollView(.vertical) {
             metadataPanel
@@ -846,7 +886,8 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
     private var metadataPanel: some View {
         CollapsibleRepoMetadataPanel(
             collapseProgress: $metadataPanelCollapseProgress,
-            panelHeight: $metadataPanelHeight
+            panelHeight: $metadataPanelHeight,
+            showsBottomDivider: !(repo.isStarred && dependencies.authSession.state.isAuthenticated)
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 RepoMetadataHeaderView(
@@ -858,15 +899,16 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
                     libraryState: libraryState,
                     onLanguageTapped: onLanguageTapped,
                     showsContributorsStat: showsContributorsStat,
+                    loadsMissingSubscriberCount: viewData.loadsMissingSubscriberCount,
                     // 工作台加载后优先使用不含 PR 的精确计数，尚未加载时沿用本地元数据。
                     openIssuesCount: repoIssuesVM?.openCount ?? repo.openIssuesCount,
                     onIssuesTapped: issuesEntryAction,
+                    xProjectsSource: viewData.xProjectsSource,
+                    selectionID: viewData.heroSelectionID,
                     onStarTapped: handleStarTapped
                 ) {
                     trailingActionsView
                 }
-                // 标题内部也有按 repo 加载的统计任务，淡化时保留其身份，避免重复挂载。
-                .stableDetailTransition(value: repo.fullName)
                 .background(WorkspaceSceneWindowReader(reference: workspaceWindow, minimumContentSize: nil))
                 heroExtension_()
                 // v1.5（2026-06-10）：RepoLocalSections 内置渲染,跟随面板整段折叠。
@@ -1014,7 +1056,7 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
                 }
                 .gettingStartedAnchor(.addToLibrary)
             }
-            if !repo.isPrivate,
+            if ProjectPrivacyPolicy.allowsPublicShare(for: repo),
                let deepLink = RepositoryDeepLink(fullName: repo.fullName, repositoryID: repo.id) {
                 RepoShareButton(repo: repo, publicURL: deepLink.publicURL) {
                     detailToastMessage = "repo.share.link.copied"
@@ -1174,6 +1216,57 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
         "\(repo.owner)/\(repo.name)"
     }
 
+    private var unavailableRepositoryNotice: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(recheckErrorRepoID == repo.id ? "repo.access.recheckFailed" : "repo.access.githubUnavailable")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            SyncIconButton(
+                isRefreshing: recheckingRepoID == repo.id,
+                disabled: recheckingRepoID == repo.id || repo.id <= 0,
+                tooltip: String.l10n("repo.access.recheck")
+            ) {
+                Task { await recheckRepository(repo) }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: repo.accessState)
+    }
+
+    private func reloadAccessEvidence(repoID: Int64) async {
+        let scope = RepoDetailDatabaseScope(dependencies)
+        guard scope.isReady else { return }
+        guard let stored = try? await dependencies.repoRepository.findById(repoID),
+              !Task.isCancelled, scope == RepoDetailDatabaseScope(dependencies) else { return }
+        readbackScope = scope
+        accessReadback = stored
+    }
+
+    private func recheckRepository(_ target: Repo) async {
+        guard recheckingRepoID == nil else { return }
+        recheckingRepoID = target.id
+        recheckErrorRepoID = nil
+        let scope = RepoDetailDatabaseScope(dependencies)
+        defer { recheckingRepoID = nil }
+        do {
+            let result = try await dependencies.repositoryAccessService.verify(target)
+            guard scope == RepoDetailDatabaseScope(dependencies) else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                readbackScope = scope
+                accessReadback = result
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            recheckErrorRepoID = target.id
+        }
+    }
+
     /// 每次详情 repo 变化先隐藏旧 Wiki 菜单，再从统一 cache-first 服务读取。
     /// stale / miss 只进入有界后台队列，详情页不等待外部 Wiki 网络。
     @MainActor
@@ -1211,5 +1304,88 @@ struct RepoDetailScaffold<Body: View, HeroExt: View>: View {
               keys.contains(WikiRepoKey(owner: repo.owner, repo: repo.name)),
               wikiRepoKey == wikiLookupKey(for: repo) else { return }
         wikiLinks = []
+    }
+}
+
+/// 笔记浮层独立持有拖拽状态，使连续宽度更新只重排浮层。高度仍由正文视口和上下栏间距决定。
+private struct RepoNoteDrawerOverlay: View {
+    let workspace: RepoNotesWorkspace?
+    let verticalInsets: EdgeInsets
+
+    @Environment(\.starcatReduceMotion) private var reduceMotion
+    @State private var preferredWidth: CGFloat?
+    @GestureState private var horizontalDrag: CGFloat? = nil
+
+    var body: some View {
+        let isDrawerOpen = workspace?.isDrawerOpen == true
+        let isMaximized = workspace?.isDrawerMaximized == true
+        let horizontalInset: CGFloat = isMaximized ? 4 : 16
+
+        GeometryReader { proxy in
+            ZStack {
+                if let workspace, isDrawerOpen {
+                    let availableWidth = max(0, proxy.size.width - horizontalInset * 2)
+                    let idealWidth = preferredWidth ?? max(480, proxy.size.width * 0.62)
+                    let width = isMaximized ? availableWidth : RepoDetailOverlayLayout.notesDrawerWidth(
+                        availableWidth: availableWidth,
+                        preferredWidth: idealWidth,
+                        horizontalDrag: horizontalDrag ?? 0
+                    )
+
+                    RepoNoteDrawer(workspace: workspace)
+                        .frame(width: width, height: proxy.size.height)
+                        .overlay(alignment: .leading) {
+                            if !isMaximized, availableWidth > RepoDetailOverlayLayout.minimumNotesDrawerWidth {
+                                resizeHandle(availableWidth: availableWidth, idealWidth: idealWidth)
+                                    .allowsHitTesting(workspace.isDrawerOpen)
+                            }
+                        }
+                        .padding(.horizontal, horizontalInset)
+                        .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        }
+        .padding(verticalInsets)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85), value: isDrawerOpen)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isMaximized)
+    }
+
+    private func resizeHandle(availableWidth: CGFloat, idealWidth: CGFloat) -> some View {
+        RepoPanelResizeHandle(horizontalDrag: $horizontalDrag) { translation in
+            preferredWidth = RepoDetailOverlayLayout.notesDrawerWidth(
+                availableWidth: availableWidth,
+                preferredWidth: idealWidth,
+                horizontalDrag: translation
+            )
+        }
+    }
+}
+
+/// 抽屉共用左缘手柄。手柄本身会移动，使用全局坐标才能稳定读取拖动距离。
+struct RepoPanelResizeHandle: View {
+    let horizontalDrag: GestureState<CGFloat?>
+    let onDragEnded: (CGFloat) -> Void
+
+    var body: some View {
+        Capsule()
+            .fill(Color.secondary.opacity(horizontalDrag.wrappedValue == nil ? 0.4 : 0.85))
+            .frame(width: 3, height: 36)
+            .frame(width: 12)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .pointerStyle(.columnResize)
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .updating(horizontalDrag) { value, drag, transaction in
+                        drag = value.translation.width
+                        transaction.animation = nil
+                    }
+                    .onEnded { value in
+                        guard value.translation.width != 0 else { return }
+                        onDragEnded(value.translation.width)
+                    }
+            )
+            .accessibilityHidden(true)
     }
 }
