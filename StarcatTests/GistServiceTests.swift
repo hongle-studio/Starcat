@@ -209,6 +209,42 @@ struct GistServiceTests {
         #expect(workspace.rows.map(\.id) == [Self.firstID])
     }
 
+    @Test("Hero 随列表选择立即交接，详情和搜索各自更新")
+    func heroUsesSelectionBeforeDetail() async throws {
+        let first = Self.document(id: Self.firstID, description: "first")
+        let other = Self.document(id: Self.otherID, description: "other")
+        let updated = Self.document(id: Self.firstID, description: "updated", version: "second")
+        let api = GistFixtureProtocol.api { request in
+            switch request.url?.path {
+            case "/user": return Self.user()
+            case "/gists/\(Self.firstID)": return (200, [:], try Self.encode(updated))
+            default: return (404, [:], Data())
+            }
+        }
+        let db = try InMemoryDatabaseManager(userId: 7)
+        try await GistCache(writer: db.writer).acceptPage([first, other], collection: .mine, syncID: UUID())
+        let service = GistService(database: db, api: api) { GistAPITests.credential }
+        let workspace = GistWorkspace(service: service)
+
+        await workspace.loadList(workspace.listKey, autoSelect: true)
+        #expect(workspace.heroDocument == first.metadata && workspace.fileKey.document == nil)
+        workspace.selectListItem(other.id)
+        #expect(workspace.heroDocument == other.metadata && workspace.fileKey.document == nil)
+        let otherKey = workspace.detailKey
+        workspace.selectListItem(first.id)
+        await workspace.loadDetail(otherKey)
+        #expect(workspace.heroDocument == first.metadata && workspace.fileKey.document == nil)
+
+        workspace.query = "no matching gist"
+        await workspace.loadList(workspace.listKey, autoSelect: true)
+        #expect(workspace.rows.isEmpty && workspace.heroDocument == first.metadata)
+        await workspace.loadDetail(workspace.detailKey)
+        #expect(workspace.heroDocument == updated.metadata)
+
+        await service.prepareForAccountChange()
+        #expect(workspace.heroDocument == nil)
+    }
+
     @Test("显式刷新保留加载失败时的右栏，详情确认新版本后换正文")
     func refreshSelectedDetail() async throws {
         let old = Self.document(id: Self.firstID)
@@ -524,32 +560,18 @@ struct GistServiceTests {
     }
 
     @Test("后缀优先着色，只有合法 JSON 才能识别为无后缀备份")
-    func fileSyntaxAndFormatting() throws {
+    func fileSyntaxAndJSONValidation() {
         #expect(GistFileSyntax.resolve(fileName: "Demo.JAVA", language: "Swift", text: "") == .java)
         #expect(GistFileSyntax.resolve(fileName: "max.lua", language: nil, text: "") == .lua)
         #expect(GistFileSyntax.resolve(fileName: "surge.conf", language: nil, text: "") == .configuration)
 
         let compact = #"{"z":9007199254740993,"a":"中文 \u0041 \"quote\"","list":[{},[],true,1.20e+03],"z":-0}"#
-        let formatted = try GistJSONFormatting.formatted(compact)
-        #expect(formatted == #"""
-            {
-              "z": 9007199254740993,
-              "a": "中文 \u0041 \"quote\"",
-              "list": [
-                {},
-                [],
-                true,
-                1.20e+03
-              ],
-              "z": -0
-            }
-            """#)
-        #expect(try GistJSONFormatting.formatted(formatted) == formatted)
         #expect(GistFileSyntax.resolve(fileName: "Sub-Store", language: nil, text: compact) == .json)
+        #expect(GistFileSyntax.resolve(fileName: "Sub-Store", language: nil, text: #"["comma before } ,}"]"#) == .json)
         #expect(GistFileSyntax.resolve(fileName: "notes.txt", language: nil, text: compact) == nil)
         #expect(GistFileSyntax.resolve(fileName: "Sub-Store", language: nil, text: #"{"a":1,}"#) == nil)
-        #expect(throws: GistJSONFormatting.Failure.invalidJSON) { try GistJSONFormatting.formatted("[1,]") }
-        #expect(throws: GistJSONFormatting.Failure.invalidJSON) { try GistJSONFormatting.formatted("not JSON") }
+        #expect(GistFileSyntax.resolve(fileName: "Sub-Store", language: nil, text: "[1, \n]") == nil)
+        #expect(GistFileSyntax.resolve(fileName: "Sub-Store", language: nil, text: "{not JSON}") == nil)
     }
 
     @Test("Java、Lua 和配置文件在 AppKit 存储中实际着色")
@@ -567,33 +589,6 @@ struct GistServiceTests {
             #expect((storage.attribute(.foregroundColor, at: tokenRange.location, effectiveRange: nil) as? NSColor) == .systemPurple)
             #expect(storage.string == text)
         }
-    }
-
-    @Test("格式化作为一次原生编辑撤销，并跳过已经变化的原文")
-    func nativeFormatUndo() throws {
-        let original = #"{"a":1}"#
-        let formatted = try GistJSONFormatting.formatted(original)
-        let textView = NSTextView()
-        let delegate = FormatUndoDelegate()
-        textView.delegate = delegate
-        textView.allowsUndo = true
-        textView.isEditable = true
-        textView.string = original
-        let viewport = RepoFileSourcePreview.Viewport()
-        viewport.textView = textView
-
-        viewport.replaceText(formatted, matching: "older", actionName: "Format")
-        #expect(textView.string == original)
-        viewport.replaceText(formatted, matching: original, actionName: "Format")
-        #expect(textView.string == formatted)
-        #expect(delegate.changedText == formatted)
-        #expect(delegate.undo.canUndo)
-        delegate.undo.undo()
-        #expect(textView.string == original)
-        #expect(delegate.changedText == original)
-        delegate.undo.redo()
-        #expect(textView.string == formatted)
-        #expect(delegate.changedText == formatted)
     }
 
     @Test("v29 现有记录原位迁移，Gist 表只由 v30 创建")
@@ -625,19 +620,6 @@ struct GistServiceTests {
         var patched = false
         var deleted = false
         var starred = false
-    }
-
-    /// 不显示窗口也能让 NSTextView 走默认编辑和撤销路径。
-    @MainActor
-    private final class FormatUndoDelegate: NSObject, NSTextViewDelegate {
-        let undo = UndoManager()
-        var changedText: String?
-
-        func undoManager(for view: NSTextView) -> UndoManager? { undo }
-
-        func textDidChange(_ notification: Foundation.Notification) {
-            changedText = (notification.object as? NSTextView)?.string
-        }
     }
 
     /// Fixture 状态可以从 URLProtocol 的非主线程同步读取。
